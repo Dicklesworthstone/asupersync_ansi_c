@@ -333,7 +333,7 @@ static void test_refused_server_reply_does_not_repoll_following_sleep(void) {
     asx_task_id task = ASX_INVALID_ID;
     asx_dispatch_record dispatches[8];
     asx_budget budget;
-    asx_outcome body = {ASX_OUTCOME_OK};
+    asx_outcome body = asx_outcome_make(ASX_OUTCOME_OK);
     asx_outcome outcome;
     asx_lab_config config;
     uint32_t i;
@@ -425,7 +425,7 @@ static void test_reseed_refuses_pending_actor_admission_then_cleanup_completes(v
     refused_spawn_client c;
     asx_task_id task = ASX_INVALID_ID;
     asx_budget budget;
-    asx_outcome body = {ASX_OUTCOME_OK};
+    asx_outcome body = asx_outcome_make(ASX_OUTCOME_OK);
     asx_outcome outcome;
     asx_lab_config config;
 

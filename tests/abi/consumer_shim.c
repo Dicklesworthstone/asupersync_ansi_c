@@ -677,6 +677,10 @@ int main(int argc, char **argv) {
         printf("%d\n", ASX_HAS_BROWSER_IO);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--max-runtimes") == 0) {
+        printf("%u\n", (unsigned)ASX_MAX_RUNTIMES);
+        return 0;
+    }
     fprintf(stderr, "[asx-consumer-shim] ABI/API stability consumer shim test (bd-56t.4)\n\n");
 
     if (argc == 2 && strcmp(argv[1], "--expect-mismatch") == 0) {

@@ -142,6 +142,7 @@ typedef struct {
     uint64_t signal_sequence;
     int sched_blocking; /* the runtime's scheduler is (about to be) blocked */
     asx_atomic_u32 lock;
+    asx_atomic_u32 signaled_count; /* alive+signaled count for O(1) empty drain (bd-bzt3) */
 } asx_waker_state;
 
 #endif /* ASX_INTERNAL_WAKER_ACCESS */

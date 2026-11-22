@@ -722,5 +722,6 @@ asx_io_backend asx_runtime_active_io_backend_selected(void) { return g_active_io
  * process-wide and goes with the last held kernel. */
 void asx_runtime_object_reset_internal(asx_kernel *k) {
     k->rt_generation = 0u;
+    k->cancel_cause_count = 0u;
     if (!asx_kernel_other_held(k)) g_active_io_backend = ASX_IO_BACKEND_GHOST;
 }

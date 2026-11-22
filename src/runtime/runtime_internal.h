@@ -498,10 +498,26 @@ typedef struct asx_kernel {
     asx_watch_arena watches;
     /* The runtime's trace: ring, digest, counters, observer. */
     asx_trace_state trace;
+    /* Immutable copies of cancel reasons referenced via `.cause` by descendant
+     * regions and linked-exit cancels (bd-j7i9), matching Rust's Box<CancelReason>. */
+    asx_cancel_reason cancel_causes[(uint32_t)(ASX_MAX_REGIONS) * 4u + (uint32_t)(ASX_MAX_TASKS)];
+    uint32_t cancel_cause_count;
     uint32_t rt_generation; /* nonzero while an initialized runtime holds it */
     uint16_t tag;           /* its index in g_kernels; stamped on its handles */
     uint8_t arenas_clear;   /* the arenas were cleared in full once: ASX_ARENA_CLEAR_N */
 } asx_kernel;
+
+static inline const asx_cancel_reason *asx_cancel_cause_store_internal(
+    asx_kernel *k, const asx_cancel_reason *r, const asx_cancel_reason *fallback) {
+    uint32_t cap = (uint32_t)(ASX_MAX_REGIONS) * 4u + (uint32_t)(ASX_MAX_TASKS);
+    if (r == NULL) return NULL;
+    if (k != NULL && k->cancel_cause_count < cap) {
+        uint32_t idx = k->cancel_cause_count++;
+        k->cancel_causes[idx] = *r;
+        return &k->cancel_causes[idx];
+    }
+    return fallback;
+}
 
 /* The library's static block: the kernel of tag 0 when no caller block is. */
 extern asx_kernel g_kernel_static;

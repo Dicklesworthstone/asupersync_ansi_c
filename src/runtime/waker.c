@@ -70,8 +70,12 @@ static asx_waker_slot *waker_slot_locked(asx_waker_state *s, const asx_waker *wa
 void asx_waker_reset_internal(asx_kernel *k) {
     asx_waker_state *s = &k->wakers;
     uint32_t i;
+    if (s->slot_count == 0u && s->active_count == 0u && s->signal_sequence == 0u &&
+        s->sched_blocking == 0 && asx_atomic_u32_load(&s->signaled_count) == 0u) {
+        return;
+    }
     waker_lock(s);
-    for (i = 0; i < ASX_MAX_WAKERS; i++) {
+    for (i = 0; i < s->slot_count; i++) {
         s->slots[i].generation = next_gen(s->slots[i].generation);
         s->slots[i].alive = 0;
         s->slots[i].signaled = 0;
@@ -82,6 +86,7 @@ void asx_waker_reset_internal(asx_kernel *k) {
     s->active_count = 0;
     s->signal_sequence = 0;
     s->sched_blocking = 0;
+    asx_atomic_u32_store(&s->signaled_count, 0u);
     waker_unlock(s);
 }
 
@@ -146,6 +151,10 @@ void asx_waker_deregister(asx_waker *waker) {
     waker_lock(s);
     slot = waker_slot_locked(s, waker);
     if (slot != NULL) {
+        if (slot->signaled) {
+            uint32_t sc = asx_atomic_u32_load(&s->signaled_count);
+            if (sc > 0u) asx_atomic_u32_store(&s->signaled_count, sc - 1u);
+        }
         slot->alive = 0;
         slot->signaled = 0;
         if (s->active_count > 0) s->active_count--;
@@ -174,8 +183,10 @@ asx_status asx_waker_wake(const asx_waker *waker) {
         return ASX_E_NOT_FOUND;
     }
     if (!slot->signaled) {
+        uint32_t sc = asx_atomic_u32_load(&s->signaled_count);
         slot->signaled = 1;
         slot->signal_sequence = ++s->signal_sequence;
+        asx_atomic_u32_store(&s->signaled_count, sc + 1u);
     }
     notify = s->sched_blocking;
     waker_unlock(s);
@@ -241,6 +252,10 @@ void asx_waker_clear(asx_waker *waker) {
     idx = waker->slot & WAKER_INDEX_MASK;
     waker_lock(s);
     if (idx < s->slot_count && s->slots[idx].generation == waker->generation) {
+        if (s->slots[idx].alive && s->slots[idx].signaled) {
+            uint32_t sc = asx_atomic_u32_load(&s->signaled_count);
+            if (sc > 0u) asx_atomic_u32_store(&s->signaled_count, sc - 1u);
+        }
         s->slots[idx].signaled = 0;
     }
     waker_unlock(s);
@@ -286,9 +301,10 @@ uint32_t asx_waker_drain_signaled_internal(asx_kernel *k, asx_task_id *out_tasks
     uint32_t count = 0;
 
     if (out_tasks == NULL || max_tasks == 0) return 0;
+    if (asx_atomic_u32_load(&s->signaled_count) == 0u) return 0u;
 
     waker_lock(s);
-    while (count < max_tasks) {
+    while (count < max_tasks && asx_atomic_u32_load(&s->signaled_count) > 0u) {
         uint32_t i;
         uint32_t best = ASX_MAX_WAKERS;
         uint64_t best_sequence = UINT64_MAX;
@@ -307,6 +323,10 @@ uint32_t asx_waker_drain_signaled_internal(asx_kernel *k, asx_task_id *out_tasks
         out_tasks[count++] = s->slots[best].task;
         s->slots[best].signaled = 0;
         s->slots[best].signal_sequence = 0;
+        {
+            uint32_t sc = asx_atomic_u32_load(&s->signaled_count);
+            if (sc > 0u) asx_atomic_u32_store(&s->signaled_count, sc - 1u);
+        }
     }
     waker_unlock(s);
     return count;
@@ -325,16 +345,9 @@ uint32_t asx_waker_drain_signaled(const asx_runtime *rt, asx_task_id *out_tasks,
 
 int asx_waker_prepare_block_internal(asx_kernel *k) {
     asx_waker_state *s = &k->wakers;
-    uint32_t i;
-    int pending = 0;
+    int pending;
     waker_lock(s);
-    for (i = 0; i < s->slot_count; i++) {
-        /* ASX_CHECKPOINT_WAIVER("bounded arena scan") */
-        if (s->slots[i].alive && s->slots[i].signaled) {
-            pending = 1;
-            break;
-        }
-    }
+    pending = asx_atomic_u32_load(&s->signaled_count) != 0u;
     if (!pending) s->sched_blocking = 1;
     waker_unlock(s);
     return !pending;

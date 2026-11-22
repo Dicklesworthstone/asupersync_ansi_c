@@ -1363,6 +1363,7 @@ test-abi-shim: $(ABI_SHIM_BIN)
 test-config-fingerprint: test-abi-shim
 	@set -eu; \
 	surface_flags="-DASX_ABI_LIBRARY_HAS_APP=$$($(ABI_SHIM_BIN) --app-available) -DASX_ABI_LIBRARY_HAS_LAB=$$($(ABI_SHIM_BIN) --lab-available)"; \
+	lib_max_runtimes="$$($(ABI_SHIM_BIN) --max-runtimes)"; \
 	for knob in ASX_MAX_REGION_CHILDREN ASX_MAX_REGIONS ASX_MAX_TASKS \
 	    ASX_MAX_OBLIGATIONS ASX_MAX_TIMERS ASX_MAX_CHANNELS \
 	    ASX_MAX_CANCEL_WITNESSES ASX_MAX_WORKERS ASX_MAX_IO_TOKENS \
@@ -1378,7 +1379,9 @@ test-config-fingerprint: test-abi-shim
 	    bin="$(TEST_DIR)/abi/mismatch-$$knob"; \
 	    echo "[asx] config mismatch control: $$knob"; \
 	    other=999u; \
-	    if [ "$$knob" = ASX_MAX_RUNTIMES ]; then other=2u; fi; \
+	    if [ "$$knob" = ASX_MAX_RUNTIMES ]; then \
+	        if [ "$$lib_max_runtimes" = 2 ]; then other=1u; else other=2u; fi; \
+	    fi; \
 	    $(CC) $(ALL_CFLAGS) $$surface_flags -U$$knob -D$$knob=$$other $(ALL_LDFLAGS) \
 	        -o "$$bin" $(ABI_SHIM_SRC) $(ABI_HOST_OBJ) $(LIB_A); \
 	    "$$bin" --expect-mismatch; \
@@ -2525,7 +2528,14 @@ SAN_ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-om
 # and release store next to them. Clang has no -Wtsan and rejects the name.
 SAN_TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer \
 	$(if $(findstring clang,$(shell $(CC) --version 2>/dev/null)),,-Wno-tsan)
-SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+# Apple Clang ASan on Darwin does not support LeakSanitizer (detect_leaks=1
+# aborts before main). Keep detect_leaks=1 on Linux and other platforms.
+ifeq ($(shell uname -s 2>/dev/null),Darwin)
+SAN_ASAN_OPTIONS := abort_on_error=1
+else
+SAN_ASAN_OPTIONS := detect_leaks=1:abort_on_error=1
+endif
+SAN_ENV := ASAN_OPTIONS=$(SAN_ASAN_OPTIONS) \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 TSAN_OPTIONS=halt_on_error=1
 
 test-asan:

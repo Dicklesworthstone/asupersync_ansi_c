@@ -44,13 +44,6 @@ static lk_entry g_link[ASX_LINK_CAPACITY];
 static uint32_t g_link_hwm;
 static asx_link_ref g_next_ref = 1u;
 
-/* The reason a linked peer is cancelled with when the exiting task had been
- * cancelled: it points at a copy of that task's reason, one per task slot,
- * because the exiting task's own slot may be released before the peer
- * applies the cancel. */
-static asx_cancel_reason g_cause[ASX_MAX_TASKS];
-static uint32_t g_cause_hwm; /* one past the highest slot written since the last reset */
-
 /* A task handle carries the task's state in its tag: tasks are the same
  * when runtime, slot and generation are (as asx/monitor/monitor.c). */
 static int same_task(asx_task_id a, asx_task_id b) { return asx_handle_same_entity(a, b); }
@@ -295,17 +288,16 @@ static void deliver_exit(lk_entry *e, asx_task_id from, const asx_outcome *reaso
 }
 
 /* linked_exit_cancel_reason (link.rs:610): CancelReason::new(LinkedExit)
- * with the message "link exit"; a cancelled exit is its cause. */
+ * with the message "link exit"; a cancelled exit is its immutable cause
+ * (stored in the peer kernel's cause pool so repeated exits never alias,
+ * bd-j7i9). */
 static void linked_exit_reason(asx_cancel_reason *out, const asx_outcome *exit, asx_task_id peer) {
-    *out = asx_cancel_reason_default_internal(asx_kernel_of(peer), ASX_CANCEL_LINKED_EXIT,
-                                              "link exit");
+    asx_kernel *k = asx_kernel_of(peer);
+    *out = asx_cancel_reason_default_internal(k, ASX_CANCEL_LINKED_EXIT, "link exit");
     if (exit->severity == ASX_OUTCOME_CANCELLED) {
-        uint32_t slot = (uint32_t)asx_handle_slot(peer);
-        if (slot < ASX_MAX_TASKS) {
-            if (slot >= g_cause_hwm) g_cause_hwm = slot + 1u;
-            g_cause[slot] = exit->cancel_reason;
-            asx_cancel_reason_with_cause_limited(out, &g_cause[slot]);
-        }
+        const asx_cancel_reason *cause =
+            asx_cancel_cause_store_internal(k, &exit->cancel_reason, NULL);
+        if (cause != NULL) asx_cancel_reason_with_cause_limited(out, cause);
     }
 }
 
@@ -394,7 +386,5 @@ uint32_t asx_link_count(void) {
 void asx_link_reset(void) {
     memset(g_link, 0, (size_t)g_link_hwm * sizeof(g_link[0]));
     g_link_hwm = 0u;
-    memset(g_cause, 0, (size_t)g_cause_hwm * sizeof(g_cause[0]));
-    g_cause_hwm = 0u;
     g_next_ref = 1u;
 }

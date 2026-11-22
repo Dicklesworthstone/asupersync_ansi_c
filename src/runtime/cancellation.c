@@ -72,15 +72,15 @@ static int budget_same(const asx_budget *a, const asx_budget *b) {
 }
 
 /* The cancel-lane priority a request publishes once it changed the record:
- * a region or direct request its own reason's cleanup priority, even when
- * a pending Cx reason strengthened the record's (cancel_request,
- * state.rs:7831-7874; the lab driver's cancel_task); a handle abort the
- * record's met cleanup budget's (request_cancel_for_handle,
- * record/task.rs:1025). */
+ * a region request's cleanup priority met with the region's shutdown ceiling
+ * (cancel_request, state.rs:7829-7874; bd-zwre), even when a pending Cx reason
+ * strengthened the record's; a direct request's own cleanup priority (the lab
+ * driver's cancel_task); and a handle abort's record-met cleanup budget
+ * priority (request_cancel_for_handle, record/task.rs:1025). */
 static uint8_t request_lane_priority(const asx_task_slot *t, const asx_cancel_reason *requested,
                                      asx_cancel_source source) {
     if (source == ASX_CANCEL_SRC_HANDLE) return t->cleanup_budget.priority;
-    return asx_cancel_cleanup_budget(requested->kind).priority;
+    return asx_cancel_cleanup_budget_for_internal(requested->kind, t, source).priority;
 }
 
 /* The reason the task's Cx sees: the record's, or one the Cx kept over it
@@ -423,10 +423,10 @@ asx_status asx_task_cancel_budget_internal(asx_task_id id, asx_cancel_kind kind,
  * the reason each subtree region's tasks are cancelled with. */
 static uint32_t g_propagate_slots[ASX_MAX_REGIONS];
 static asx_cancel_reason g_propagate_reasons[ASX_MAX_REGIONS];
-/* asx_region_cancel: the reason this request derives for each region (Rust's
- * region_reasons map), for the trace event, and each region's position in the
- * subtree order, by slot. Valid only inside the call. */
-static asx_cancel_reason g_propagate_requested[ASX_MAX_REGIONS];
+/* asx_region_cancel: immutable stored parent-cause pointer per subtree entry
+ * (allocated on first descendant from k->cancel_causes so it outlives the
+ * call and later strengthening), and each region's position in subtree order. */
+static const asx_cancel_reason *g_propagate_stored[ASX_MAX_REGIONS];
 static uint32_t g_propagate_pos[ASX_MAX_REGIONS];
 
 /* Cancel every live task of the subtree (rooted at subtree entry 0) with
@@ -551,29 +551,29 @@ asx_status asx_region_cancel(asx_region_id region, const asx_cancel_reason *reas
         settle_regions[r] = rid;
         if (r != 0u) asx_region_ceiling_inherit_internal(k, rs);
         g_propagate_pos[slot] = r;
+        g_propagate_stored[r] = NULL;
         if (r == 0u) {
             g_propagate_reasons[0] = *reason;
-            g_propagate_requested[0] = *reason;
         } else {
-            /* What is stored is caused by the parent's stored reason, which
-             * outlives this call; parents precede children in the subtree
-             * order. The event carries what this request derives, caused by
-             * the parent's reason of this request (Rust's region_reasons,
-             * state.rs:7692-7753), which differs when the parent kept a
-             * stronger one: ParentCancelled chain 2 kept, a User request
-             * chain 0: the child's event has chain 1, not 3. */
+            /* Rust's region_reasons map (state.rs:7692-7753, bd-j7i9): each
+             * descendant chains from an immutable copy of its parent's reason
+             * of THIS request (allocated in k->cancel_causes on first child so
+             * later parent strengthening or reclaim never mutates it), used
+             * for region.cancelled, region state, cancel.requested and tasks. */
             uint32_t pslot = asx_handle_slot(rs->parent_id);
-            asx_region_slot *parent = &k->regions[pslot];
-            parent_cancelled_reason(&g_propagate_reasons[r], rs->parent_id, &parent->cancel_reason,
-                                    reason->timestamp);
-            parent_cancelled_reason(&g_propagate_requested[r], rs->parent_id,
-                                    &g_propagate_requested[g_propagate_pos[pslot]],
-                                    reason->timestamp);
+            uint32_t ppos = g_propagate_pos[pslot];
+            if (g_propagate_stored[ppos] == NULL) {
+                g_propagate_stored[ppos] =
+                    asx_cancel_cause_store_internal(k, &g_propagate_reasons[ppos],
+                                                    &k->regions[pslot].cancel_reason);
+            }
+            parent_cancelled_reason(&g_propagate_reasons[r], rs->parent_id,
+                                    g_propagate_stored[ppos], reason->timestamp);
         }
         payload.text = NULL;
-        payload.reason = &g_propagate_requested[r];
+        payload.reason = &g_propagate_reasons[r];
         asx_trace_emit_payload_internal(k, ASX_TRACE_REGION_CANCELLED, rid,
-                                        (uint64_t)g_propagate_requested[r].kind, &payload);
+                                        (uint64_t)g_propagate_reasons[r].kind, &payload);
 
         if (rs->state == ASX_REGION_CLOSED) continue;
         if (!rs->cancel_requested) {

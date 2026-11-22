@@ -126,7 +126,11 @@ static int g_quiet;
  * (a --fuzz run, whose shapes are built not to need 32) says otherwise. */
 static uint32_t g_seeds = MM_SEEDS;
 
-static void mm_say(const char *fmt, ...) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void
+mm_say(const char *fmt, ...) {
     va_list ap;
     if (g_quiet) return;
     va_start(ap, fmt);

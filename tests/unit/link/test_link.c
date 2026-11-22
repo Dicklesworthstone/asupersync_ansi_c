@@ -522,6 +522,72 @@ static void test_a_lane_link_request_takes_a_step_and_its_exit_follows(void) {
            "and the server's trapped EXIT reached handle_info");
 }
 
+/* Regression for bd-j7i9: a peer linked to two cancelled tasks keeps the
+ * winning LinkedExit's full cause chain even after a second linked exit (with
+ * a shorter chain) arrives later, and even after the exiting task's parent
+ * region is strengthened to a shorter reason. */
+static void test_repeated_linked_exits_preserve_winning_cause_chain(void) {
+    asx_region_id parent = ASX_INVALID_ID;
+    asx_region_id child = ASX_INVALID_ID;
+    asx_task_id a = ASX_INVALID_ID;
+    asx_task_id b = ASX_INVALID_ID;
+    asx_task_id peer = ASX_INVALID_ID;
+    asx_link_ref ref1 = 0u;
+    asx_link_ref ref2 = 0u;
+    asx_cancel_reason req;
+    asx_cancel_reason shut;
+    asx_cancel_reason a_reason;
+    asx_cancel_reason b_reason;
+    asx_cancel_reason got;
+    asx_outcome out_a;
+    asx_outcome out_b;
+
+    setup();
+    MUST_OK(asx_region_open_child(g_root, &parent));
+    MUST_OK(asx_region_open_child(parent, &child));
+    MUST_OK(asx_task_spawn(child, finish_poll, NULL, &a));
+    MUST_OK(asx_task_spawn(g_root, finish_poll, NULL, &b));
+    MUST_OK(asx_task_spawn(g_root, finish_poll, NULL, &peer));
+    MUST_OK(asx_link_establish(peer, a, ASX_EXIT_PROPAGATE, &ref1));
+    MUST_OK(asx_link_establish(peer, b, ASX_EXIT_PROPAGATE, &ref2));
+
+    /* Cancel parent -> child: `a` gets ParentCancelled caused by parent's User
+     * (cause_chain_len == 1). */
+    req = asx_cancel_reason_default(test_runtime(), ASX_CANCEL_USER, "root");
+    req.origin_region = parent;
+    req.timestamp = 10u;
+    MUST_OK(asx_region_cancel(parent, &req, NULL));
+    ASSERT(cancel_reason_of(a, &a_reason), "task a cancelled via child region");
+    ASSERT(asx_cancel_reason_chain_links(&a_reason) == 1u, "task a has cause_chain_len 1");
+
+    /* Strengthen parent to Shutdown (len 0): `a`'s immutable cause must keep
+     * its link to parent's original User reason (len 1). */
+    shut = asx_cancel_reason_default(test_runtime(), ASX_CANCEL_SHUTDOWN, NULL);
+    shut.origin_region = parent;
+    shut.timestamp = 15u;
+    MUST_OK(asx_region_cancel(parent, &shut, NULL));
+    ASSERT(asx_cancel_reason_chain_links(&a_reason) == 1u,
+           "parent strengthening does not truncate existing cause chain");
+
+    /* `a` exits cancelled first: `peer` receives LinkedExit -> ParentCancelled -> User (len 2). */
+    out_a = asx_outcome_cancelled(&a_reason);
+    asx_link_task_finished(a, &out_a, 20u);
+    ASSERT(cancel_reason_of(peer, &got) && got.kind == ASX_CANCEL_LINKED_EXIT,
+           "first linked exit cancels peer with LinkedExit");
+    ASSERT(asx_cancel_reason_chain_links(&got) == 2u, "first linked exit has cause_chain_len 2");
+
+    /* `b` exits cancelled later with a plain User reason (len 0): losing
+     * LinkedExit must not overwrite the winning LinkedExit's cause node. */
+    b_reason = asx_cancel_reason_default(test_runtime(), ASX_CANCEL_USER, "later");
+    b_reason.timestamp = 30u;
+    out_b = asx_outcome_cancelled(&b_reason);
+    asx_link_task_finished(b, &out_b, 30u);
+    ASSERT(cancel_reason_of(peer, &got) && got.kind == ASX_CANCEL_LINKED_EXIT,
+           "peer keeps LinkedExit after second exit");
+    ASSERT(asx_cancel_reason_chain_links(&got) == 2u,
+           "second linked exit does not overwrite winning cause chain");
+}
+
 int main(void) {
     printf("test_link:\n");
 
@@ -545,6 +611,7 @@ int main(void) {
     RUN(test_the_runtime_cancels_a_peer_when_a_task_fails);
     RUN(test_a_runtime_reset_forgets_links);
     RUN(test_a_lane_link_request_takes_a_step_and_its_exit_follows);
+    RUN(test_repeated_linked_exits_preserve_winning_cause_chain);
 
     printf("\n  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

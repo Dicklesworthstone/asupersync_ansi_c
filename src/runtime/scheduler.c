@@ -845,8 +845,8 @@ static asx_status sched_transition(asx_task_slot *t, asx_task_id tid, asx_task_s
 /* Wake every task whose waker was signaled. Returns the count woken. */
 static uint32_t sched_drain_wakers(asx_kernel *k) {
     asx_task_id woken[16];
-    uint32_t total = 0;
-    uint32_t n;
+    uint32_t total = 0, n;
+    if (asx_atomic_u32_load(&k->wakers.signaled_count) == 0u) return 0u;
 
     do {
         uint32_t i;
@@ -1127,10 +1127,10 @@ static asx_status sched_poll_slot(asx_kernel *k, uint32_t i, asx_region_slot *rs
          * itself during the poll (yield_now, src/runtime/yield_now.rs). */
         if (lab && !t->park_requested) asx_lab_schedule(t, t->lab_waker_prio);
         asx_task_apply_cleanup_budget_internal(t);
-        /* The poll acknowledged its cancel: the cancel lane at the cleanup
-         * priority, then the cancel waker if a budget cancel left it due
+        /* Reconcile ack (record/task.rs:1148,1202) and schedule cancel lane
          * (lab/runtime.rs:5027-5036). */
         if (lab && t->lab_ack_in_poll) {
+            if (t->cleanup_applied) t->budget = t->cleanup_budget;
             asx_lab_schedule_cancel(t, t->cleanup_budget.priority);
             sched_fire_due_cancel_waker(t);
         }

@@ -2657,6 +2657,224 @@ TEST(a_completion_the_scheduler_helper_did_not_see_still_releases_the_witness) {
     asx_runtime_reset(test_runtime());
 }
 
+/* --- Regressions for bd-zwre (shutdown ceiling priority & lab ack budget
+ *     reconciliation) and bd-j7i9 (request-scoped immutable cause chains) --- */
+
+typedef struct {
+    asx_task_id target;
+    uint32_t seen;
+    uint32_t chain_len;
+} cancel_req_observer;
+
+static void observe_cancel_request_chain(void *ctx, const asx_trace_event *event,
+                                         const asx_trace_payload *payload) {
+    cancel_req_observer *o = (cancel_req_observer *)ctx;
+    if (event->kind == ASX_TRACE_CANCEL_REQUEST && event->entity_id == (uint64_t)o->target &&
+        payload->reason != NULL) {
+        o->seen++;
+        o->chain_len = asx_cancel_reason_chain_links(payload->reason);
+    }
+}
+
+static asx_status poll_park_until_cancel(void *ud, asx_task_id self) {
+    asx_checkpoint_result cr;
+    (void)ud;
+    if (asx_checkpoint(self, &cr) == ASX_OK && cr.cancelled) return ASX_OK;
+    (void)asx_task_park(self);
+    return ASX_E_PENDING;
+}
+
+TEST(region_cancel_ceiling_priority_orders_lab_cancel_lane) {
+    /* bd-zwre: a region shutdown ceiling carrying a priority above User's
+     * default (200) must publish on the lab cancel lane at that higher
+     * priority (state.rs:7829-7874), so its task is dispatched ahead of a
+     * sibling cancelled at default priority. */
+    asx_region_id root;
+    asx_region_id r_lo;
+    asx_region_id r_hi;
+    asx_task_id t_lo;
+    asx_task_id t_hi;
+    asx_budget hi_ceiling;
+    asx_budget run;
+    asx_cancel_reason r;
+    asx_dispatch_record dispatches[16];
+    uint32_t n;
+    uint32_t i;
+    int first_cancel_idx = -1;
+
+    asx_runtime_reset(test_runtime());
+    ASSERT_EQ(asx_scheduler_use_lab_dispatch(91u), ASX_OK);
+    ASSERT_EQ(asx_region_open(test_runtime(), &root), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(root, &r_lo), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(root, &r_hi), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(r_lo, poll_park_until_cancel, NULL, &t_lo), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(r_hi, poll_park_until_cancel, NULL, &t_hi), ASX_OK);
+
+    /* Park both tasks on their initial ready-lane polls. */
+    run = asx_budget_from_polls(16);
+    SCHED_RUN_IGNORE(root, &run);
+
+    /* Record dispatches for the cancel phase. Cancel r_lo first (prio 200),
+     * then r_hi with ceiling priority 242: r_hi must run first on cancel lane. */
+    memset(dispatches, 0, sizeof(dispatches));
+    asx_scheduler_record_dispatches(dispatches, 16u);
+    r = ceiling_test_reason(r_lo);
+    ASSERT_EQ(asx_region_cancel(r_lo, &r, NULL), ASX_OK);
+    hi_ceiling = asx_budget_infinite();
+    hi_ceiling.poll_quota = 31u;
+    hi_ceiling.priority = 242u;
+    r = ceiling_test_reason(r_hi);
+    ASSERT_EQ(cancel_with_ceiling(r_hi, &r, &hi_ceiling, NULL), ASX_OK);
+
+    run = asx_budget_from_polls(16);
+    ASSERT_EQ(asx_scheduler_run(root, &run), ASX_OK);
+    n = asx_scheduler_dispatches_recorded();
+    for (i = 0u; i < n; i++) {
+        if (dispatches[i].lane == ASX_DISPATCH_LANE_CANCEL) {
+            first_cancel_idx = (int)i;
+            break;
+        }
+    }
+    ASSERT_TRUE(first_cancel_idx >= 0);
+    ASSERT_EQ(asx_handle_index(dispatches[first_cancel_idx].task), asx_handle_index(t_hi));
+    asx_runtime_reset(test_runtime());
+}
+
+typedef struct {
+    asx_sleep_state s1;
+    asx_sleep_state s2;
+    uint32_t stage;
+} sleep_yield_sleep_state;
+
+static asx_status poll_sleep_yield_sleep_return(void *ud, asx_task_id self) {
+    sleep_yield_sleep_state *st = (sleep_yield_sleep_state *)ud;
+    asx_status rc;
+    if (st->stage == 0u) {
+        rc = asx_sleep_poll(&st->s1, self);
+        if (rc == ASX_E_PENDING) return ASX_E_PENDING;
+        st->stage = 1u;
+        return ASX_E_PENDING; /* yield */
+    }
+    if (st->stage == 1u) {
+        rc = asx_sleep_poll(&st->s2, self);
+        if (rc == ASX_E_PENDING) return ASX_E_PENDING;
+        st->stage = 2u;
+        return ASX_OK;
+    }
+    return ASX_OK;
+}
+
+TEST(lab_repeated_ack_in_cancelling_refills_cleanup_budget_and_matches_rust_dispatches) {
+    /* bd-zwre (gen-96-1330): a cancelled task with shutdown ceiling poll_quota=2
+     * running sleep/yield/sleep/return acknowledges on sleep #2 in Cancelling;
+     * Rust's consume_checkpoint_cancel_ack reconciles cleanup_budget back into
+     * budget (record/task.rs:1148,1202), so poll 3 still has quota left, no
+     * PollQuota cancel waker fires, and there are exactly 3 cancel dispatches
+     * (no 4th retired cancel-lane dispatch). */
+    static asx_lab lab;
+    asx_lab_config cfg;
+    asx_region_id root;
+    asx_region_id child;
+    asx_task_id tid;
+    sleep_yield_sleep_state body;
+    asx_budget ceiling;
+    asx_budget run;
+    asx_cancel_reason req;
+    asx_cancel_reason got;
+    asx_dispatch_record dispatches[16];
+    uint32_t n;
+    uint32_t cancel_dispatches = 0u;
+    uint32_t i;
+
+    asx_runtime_reset(test_runtime());
+    asx_lab_config_init(&cfg);
+    cfg.seed = 96u;
+    ASSERT_EQ(asx_lab_init(&lab, &cfg), ASX_OK);
+    ASSERT_EQ(asx_region_open(&lab.rt, &root), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(root, &child), ASX_OK);
+    memset(&body, 0, sizeof(body));
+    ASSERT_EQ(asx_sleep_init(&body.s1, 1000000u), ASX_OK);
+    ASSERT_EQ(asx_sleep_init(&body.s2, 1000000u), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(child, poll_sleep_yield_sleep_return, &body, &tid), ASX_OK);
+
+    /* Initial poll parks on s1 without advancing virtual time. */
+    run = asx_budget_from_polls(4);
+    ASSERT_EQ(asx_scheduler_run_until_idle(root, &run), ASX_E_PENDING);
+
+    memset(dispatches, 0, sizeof(dispatches));
+    asx_scheduler_record_dispatches(dispatches, 16u);
+    ceiling = asx_budget_infinite();
+    ceiling.poll_quota = 2u;
+    req = ceiling_test_reason(child);
+    ASSERT_EQ(cancel_with_ceiling(child, &req, &ceiling, NULL), ASX_OK);
+
+    run = asx_budget_from_polls(16);
+    ASSERT_EQ(asx_scheduler_run(root, &run), ASX_OK);
+    n = asx_scheduler_dispatches_recorded();
+    for (i = 0u; i < n; i++) {
+        if (dispatches[i].lane == ASX_DISPATCH_LANE_CANCEL) cancel_dispatches++;
+    }
+    ASSERT_EQ(cancel_dispatches, 3u);
+    ASSERT_EQ(asx_task_get_cancel_reason(tid, &got), ASX_OK);
+    ASSERT_EQ((int)got.kind, (int)ASX_CANCEL_USER);
+    asx_lab_shutdown(&lab);
+}
+
+TEST(nested_region_cancel_uses_request_chain_for_task_and_survives_parent_strengthen) {
+    /* bd-j7i9 (gen-93-881): when an ancestor already holds a longer stored
+     * ParentCancelled chain, a fresh User cancel on a mid-level region must
+     * deliver THIS request's chain (len 2 at grandchild, not len 3/4) to both
+     * cancel.requested and stored task cancel_reason; strengthening the parent
+     * afterwards must not mutate or truncate existing cause chains. */
+    asx_region_id r0, r1, r2, r3;
+    asx_task_id t_done, t4;
+    asx_budget run;
+    asx_cancel_reason req0, req1, shut2, got;
+    cancel_req_observer obs;
+
+    asx_runtime_reset(test_runtime());
+    ASSERT_EQ(asx_region_open(test_runtime(), &r0), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(r0, &r1), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(r1, &r2), ASX_OK);
+    ASSERT_EQ(asx_region_open_child(r2, &r3), ASX_OK);
+    /* Register a pending async finalizer on r3 so r3 stops in FINALIZING
+     * (where cleanup tasks can be spawned uncancelled) after r0..r3 cancel. */
+    ASSERT_EQ(asx_task_spawn(r3, poll_complete, NULL, &t_done), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(r3, poll_pending, NULL), ASX_OK);
+    req0 = test_reason(ASX_CANCEL_USER, r0, 5u, "outer");
+    ASSERT_EQ(asx_region_cancel(r0, &req0, NULL), ASX_OK);
+    run = asx_budget_from_polls(4);
+    SCHED_RUN_IGNORE(r0, &run);
+    ASSERT_EQ(asx_region_get_cancel_reason(r2, &got), ASX_OK);
+    ASSERT_EQ(asx_cancel_reason_chain_links(&got), 2u);
+
+    /* Spawn an uncancelled cleanup task in r3 (now FINALIZING). */
+    ASSERT_EQ(asx_task_spawn_cleanup(r3, poll_pending, NULL, &t4), ASX_OK);
+
+    memset(&obs, 0, sizeof(obs));
+    obs.target = t4;
+    asx_trace_set_observer(test_runtime(), observe_cancel_request_chain, &obs);
+
+    /* Cancel r1 (stored chain 1) -> r2 (stored chain 2) -> r3 (t4 newly
+     * cancelled) with User (chain 0): THIS request gives r1=0, r2=1, r3=2
+     * (NOT r2_stored=2 -> r3=3!). */
+    req1 = test_reason(ASX_CANCEL_USER, r1, 10u, "inner");
+    ASSERT_EQ(asx_region_cancel(r1, &req1, NULL), ASX_OK);
+    asx_trace_set_observer(test_runtime(), NULL, NULL);
+
+    ASSERT_EQ(obs.seen, 1u);
+    ASSERT_EQ(obs.chain_len, 2u);
+    ASSERT_EQ(asx_task_get_cancel_reason(t4, &got), ASX_OK);
+    ASSERT_EQ(asx_cancel_reason_chain_links(&got), 2u);
+
+    /* Strengthening r2 with Shutdown (len 0) must not truncate t4's chain. */
+    shut2 = test_reason(ASX_CANCEL_SHUTDOWN, r2, 15u, NULL);
+    ASSERT_EQ(asx_region_cancel(r2, &shut2, NULL), ASX_OK);
+    ASSERT_EQ(asx_task_get_cancel_reason(t4, &got), ASX_OK);
+    ASSERT_EQ(asx_cancel_reason_chain_links(&got), 2u);
+    asx_runtime_reset(test_runtime());
+}
+
 int main(void) {
     test_log_open("unit", "runtime/cancellation", "test_cancellation");
     fprintf(stderr, "=== test_cancellation (runtime) ===\n");
@@ -2737,6 +2955,9 @@ int main(void) {
     RUN_TEST(scheduler_refuses_to_complete_a_task_whose_state_is_corrupt);
     RUN_TEST(runtime_reset_releases_the_witnesses_of_tasks_cancelled_and_never_completed);
     RUN_TEST(a_completion_the_scheduler_helper_did_not_see_still_releases_the_witness);
+    RUN_TEST(region_cancel_ceiling_priority_orders_lab_cancel_lane);
+    RUN_TEST(lab_repeated_ack_in_cancelling_refills_cleanup_budget_and_matches_rust_dispatches);
+    RUN_TEST(nested_region_cancel_uses_request_chain_for_task_and_survives_parent_strengthen);
 
     TEST_REPORT();
     test_log_close();
