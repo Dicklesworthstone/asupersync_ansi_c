@@ -161,8 +161,9 @@ typedef struct {
     uint64_t window_ns;
     asx_restart_backoff backoff;
     asx_supervisor_escalation escalation;
-    double storm_threshold;      /* restarts per second, 0 for none */
-    asx_name_registry *registry; /* the children's, or NULL */
+    double storm_threshold;                     /* restarts per second, 0 for none */
+    asx_name_registry *registry;                /* the children's, or NULL */
+    asx_shared_restart_domain *shared_restarts; /* shared restart domain, or NULL */
     int has_budget;
     asx_budget budget;
     uint32_t n;
@@ -391,6 +392,36 @@ static void record_restart(sup_slot *s, uint64_t now) {
     s->n_restarts = kept;
     /* An allowed batch leaves fewer than max_restarts in the window. */
     if (s->n_restarts < ASX_SUPERVISOR_MAX_RESTARTS) s->restarts[s->n_restarts++] = now;
+}
+
+static uint64_t shared_window_cutoff(const asx_shared_restart_domain *d, uint64_t now) {
+    return now > d->window_ns ? now - d->window_ns : 0u;
+}
+
+static uint32_t shared_recent_count(const asx_shared_restart_domain *d, uint64_t now) {
+    uint64_t cutoff;
+    uint32_t i;
+    uint32_t n = 0u;
+    if (d == NULL || !d->initialized) return 0u;
+    cutoff = shared_window_cutoff(d, now);
+    for (i = 0; i < d->n_restarts; i++) {
+        if (d->restarts[i] >= cutoff) n++;
+    }
+    return n;
+}
+
+static void shared_record_restart(asx_shared_restart_domain *d, uint64_t now) {
+    uint64_t cutoff;
+    uint32_t i;
+    uint32_t kept = 0u;
+    if (d == NULL || !d->initialized) return;
+    cutoff = shared_window_cutoff(d, now);
+    for (i = 0; i < d->n_restarts; i++) {
+        if (d->restarts[i] >= cutoff) d->restarts[kept++] = d->restarts[i];
+    }
+    d->n_restarts = kept;
+    if (d->n_restarts < ASX_SUPERVISOR_MAX_RESTARTS) d->restarts[d->n_restarts++] = now;
+    d->total_recorded++;
 }
 
 /* Rust's InvalidStormThreshold is a threshold that is not finite or not
@@ -1217,6 +1248,7 @@ static asx_status sub_wait_exit(sup_slot *s, asx_task_id self) {
         s->n_ready--;
         return ASX_OK;
     }
+    if (s->boot_pos < s->n) return ASX_OK; /* dynamically added children pending boot */
     for (pos = 0; pos < s->n; pos++) {
         if (s->running[pos].present) {
             park(self);
@@ -1372,22 +1404,37 @@ static void handle_exit(sup_slot *s) {
         return;
     }
     now = sup_now();
-    allowed = recent_count(s, now) < s->max_restarts;
-    if (!allowed && s->escalation == ASX_ESCALATION_RESET_COUNTER) {
-        s->n_restarts = 0;
-        allowed = recent_count(s, now) < s->max_restarts;
+    {
+        int local_allowed = recent_count(s, now) < s->max_restarts;
+        int shared_allowed =
+            s->shared_restarts == NULL ||
+            shared_recent_count(s->shared_restarts, now) < s->shared_restarts->max_restarts;
+        allowed = local_allowed && shared_allowed;
+        if (!allowed && s->escalation == ASX_ESCALATION_RESET_COUNTER) {
+            if (!local_allowed) s->n_restarts = 0;
+            if (!shared_allowed && s->shared_restarts != NULL) s->shared_restarts->n_restarts = 0;
+            local_allowed = recent_count(s, now) < s->max_restarts;
+            shared_allowed =
+                s->shared_restarts == NULL ||
+                shared_recent_count(s->shared_restarts, now) < s->shared_restarts->max_restarts;
+            allowed = local_allowed && shared_allowed;
+        }
+        if (allowed) {
+            begin_restart(s, failed, now);
+            return;
+        }
+        if (!shared_allowed && s->shared_restarts != NULL) s->shared_restarts->total_refused++;
+        if (s->escalation == ASX_ESCALATION_STOP) {
+            call(s, SUB_DRAIN, failed, PC_STOPPED_DRAINED);
+            return;
+        }
+        report_err_at(s,
+                      !shared_allowed ? ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT
+                                      : ASX_SUPERVISOR_ERR_RESTART_LIMIT,
+                      failed);
+        if (s->escalation == ASX_ESCALATION_ESCALATE) escalate(s, failed);
+        s->pc = PC_FINISH;
     }
-    if (allowed) {
-        begin_restart(s, failed, now);
-        return;
-    }
-    if (s->escalation == ASX_ESCALATION_STOP) {
-        call(s, SUB_DRAIN, failed, PC_STOPPED_DRAINED);
-        return;
-    }
-    report_err_at(s, ASX_SUPERVISOR_ERR_RESTART_LIMIT, failed);
-    if (s->escalation == ASX_ESCALATION_ESCALATE) escalate(s, failed);
-    s->pc = PC_FINISH;
 }
 
 /* The drained children to start again (:3240-3250): not TEMPORARY, and
@@ -1436,6 +1483,7 @@ static void restart_next(sup_slot *s) {
     if (!s->counted) {
         uint64_t now = sup_now();
         record_restart(s, now);
+        shared_record_restart(s->shared_restarts, now);
         s->report.restart_batches++;
         /* :3296-3304: set once; the failed child's latest generation is
          * the trace's. */
@@ -1542,8 +1590,21 @@ static asx_status ctl_poll(void *user_data, asx_task_id self) {
             s->boot_pos++;
             s->pc = PC_BOOT;
             break;
-        case PC_WAIT: call(s, SUB_WAIT_EXIT, 0, PC_WAITED); break;
-        case PC_WAITED: handle_exit(s); break;
+        case PC_WAIT:
+            if (s->boot_pos < s->n) {
+                s->pc = PC_BOOT;
+                break;
+            }
+            call(s, SUB_WAIT_EXIT, 0, PC_WAITED);
+            break;
+        case PC_WAITED:
+            if (s->sub_found == SUP_NONE && s->boot_pos < s->n &&
+                s->report.outcome == ASX_OUTCOME_OK && !cancelled(s)) {
+                s->pc = PC_BOOT;
+                break;
+            }
+            handle_exit(s);
+            break;
         case PC_STOPPED_DRAINED:
             if (sub_failed(s)) {
                 record_error(s, &s->sub_err);
@@ -1667,6 +1728,28 @@ asx_status asx_child_spec_depends_on(asx_child_spec *spec, uint32_t dep_index) {
     return ASX_OK;
 }
 
+asx_status asx_shared_restart_domain_init(asx_shared_restart_domain *domain, uint32_t max_restarts,
+                                          uint64_t window_ns) {
+    if (domain == NULL || max_restarts > ASX_SUPERVISOR_MAX_RESTARTS) {
+        return ASX_E_INVALID_ARGUMENT;
+    }
+    memset(domain, 0, sizeof(*domain));
+    domain->max_restarts = max_restarts;
+    domain->window_ns = window_ns;
+    domain->initialized = 1;
+    return ASX_OK;
+}
+
+uint32_t asx_shared_restart_domain_count(const asx_shared_restart_domain *domain, asx_time now) {
+    return shared_recent_count(domain, now);
+}
+
+void asx_shared_restart_domain_reset(asx_shared_restart_domain *domain) {
+    if (domain == NULL || !domain->initialized) return;
+    domain->n_restarts = 0u;
+    memset(domain->restarts, 0, sizeof(domain->restarts));
+}
+
 void asx_supervisor_config_init(asx_supervisor_config *cfg, const char *name, uint32_t max_restarts,
                                 uint64_t window_ns) {
     if (cfg == NULL) return;
@@ -1787,6 +1870,9 @@ asx_status asx_supervisor_spawn(asx_supervisor_handle *out, asx_region_id region
         return ASX_E_INVALID_ARGUMENT;
     }
     if (!storm_threshold_valid(config->storm_threshold)) return ASX_E_INVALID_ARGUMENT;
+    if (config->shared_restarts != NULL && !config->shared_restarts->initialized) {
+        return ASX_E_INVALID_ARGUMENT;
+    }
     for (i = 0; i < child_count; i++) {
         if (children[i].name == NULL || strlen(children[i].name) >= ASX_SUPERVISOR_NAME_MAX ||
             children[i].start == NULL ||
@@ -1845,6 +1931,7 @@ asx_status asx_supervisor_spawn(asx_supervisor_handle *out, asx_region_id region
     s->escalation = config->escalation;
     s->storm_threshold = config->storm_threshold;
     s->registry = config->registry;
+    s->shared_restarts = config->shared_restarts;
     s->has_budget = config->budget != NULL;
     if (config->budget != NULL) s->budget = *config->budget;
     s->n = child_count;
@@ -1949,6 +2036,90 @@ int asx_supervisor_is_alive(asx_supervisor_handle sup) {
 int asx_supervisor_finished(asx_supervisor_handle sup) {
     const sup_slot *s = sup_lookup(sup);
     return s != NULL && s->finished;
+}
+
+asx_status asx_supervisor_add_child(asx_supervisor_handle sup, const asx_child_spec *spec,
+                                    uint32_t *out_child_index) {
+    sup_slot *s = sup_lookup(sup);
+    sup_child *c;
+    uint32_t pos;
+    uint32_t i;
+    uint32_t mapped_deps[ASX_SUPERVISOR_MAX_DEPS];
+    uint32_t mapped_count = 0u;
+
+    if (s == NULL || spec == NULL) return ASX_E_INVALID_ARGUMENT;
+    if (s->finished || sup_ended(s) || s->pc >= PC_FINISH || s->task == ASX_INVALID_ID) {
+        return ASX_E_INVALID_STATE;
+    }
+    if (s->n >= SUP_CHILDREN) return ASX_E_RESOURCE_EXHAUSTED;
+    if (spec->name == NULL || spec->name[0] == '\0' ||
+        strlen(spec->name) >= ASX_SUPERVISOR_NAME_MAX || spec->start == NULL ||
+        (unsigned)spec->restart > (unsigned)ASX_CHILD_TEMPORARY ||
+        spec->dep_count > ASX_SUPERVISOR_MAX_DEPS) {
+        return ASX_E_INVALID_ARGUMENT;
+    }
+    if (spec->registration_name != NULL) {
+        if (s->registry == NULL || spec->registration_name[0] == '\0' ||
+            strlen(spec->registration_name) > ASX_NAME_MAX_LEN ||
+            (unsigned)spec->registration_collision > (unsigned)ASX_NAME_COLLISION_WAIT) {
+            return ASX_E_INVALID_ARGUMENT;
+        }
+    }
+    for (i = 0u; i < s->n; i++) {
+        if (strcmp(s->children[i].name, spec->name) == 0) return ASX_E_NAME_CONFLICT;
+    }
+    for (i = 0u; i < spec->dep_count; i++) {
+        uint32_t dep_spec = spec->depends_on[i];
+        uint32_t k;
+        uint32_t found = SUP_NONE;
+        int dup = 0;
+        for (k = 0u; k < s->n; k++) {
+            if (s->children[k].spec_index == dep_spec) {
+                found = k;
+                break;
+            }
+        }
+        if (found == SUP_NONE) return ASX_E_INVALID_ARGUMENT;
+        for (k = 0u; k < mapped_count; k++) {
+            if (mapped_deps[k] == found) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) mapped_deps[mapped_count++] = found;
+    }
+
+    pos = s->n;
+    c = &s->children[pos];
+    memset(c, 0, sizeof(*c));
+    (void)copy_name(c->name, spec->name);
+    c->spec_index = pos;
+    c->start = spec->start;
+    c->user_data = spec->user_data;
+    c->restart = spec->restart;
+    c->required = spec->required;
+    c->start_immediately = spec->start_immediately;
+    c->shutdown_budget = spec->shutdown_budget;
+    if (spec->registration_name != NULL) {
+        c->has_registration = 1u;
+        c->collision = spec->registration_collision;
+        memcpy(c->reg_name, spec->registration_name, strlen(spec->registration_name));
+    }
+    c->dep_count = mapped_count;
+    for (i = 0u; i < mapped_count; i++) c->deps[i] = mapped_deps[i];
+    memset(&s->running[pos], 0, sizeof(s->running[pos]));
+    memset(&s->latest[pos], 0, sizeof(s->latest[pos]));
+    s->numbers[pos] = 0u;
+    s->n++;
+
+    if (out_child_index != NULL) *out_child_index = pos;
+    wake_at(s->task, ASX_BUDGET_DEFAULT_PRIORITY);
+    return ASX_OK;
+}
+
+uint32_t asx_supervisor_child_count(asx_supervisor_handle sup) {
+    const sup_slot *s = sup_lookup(sup);
+    return s != NULL ? s->n : 0u;
 }
 
 void asx_supervisor_reset(void) {

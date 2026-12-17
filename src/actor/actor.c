@@ -74,6 +74,7 @@ typedef struct {
     asx_budget phase_original;
     asx_budget phase_baseline;
     uint64_t evicted; /* casts evicted under DROP_OLDEST */
+    uint64_t dropped; /* casts dropped under DROP_NEW */
     /* The system lane (Rust SystemLane, gen_server.rs:836): DOWN and EXIT
      * messages the runtime delivers outside the bounded mailbox, a FIFO
      * the loop takes ahead of it. Closed once the server stops. */
@@ -549,6 +550,8 @@ asx_status asx_actor_spawn(asx_actor_handle *out, asx_region_id region,
     asx_status st;
 
     if (out == NULL || behavior == NULL) return ASX_E_INVALID_ARGUMENT;
+    if ((unsigned)behavior->cast_overflow_policy > (unsigned)ASX_ACTOR_OVERFLOW_DROP_NEW)
+        return ASX_E_INVALID_ARGUMENT;
     if (mailbox_capacity == 0u || mailbox_capacity > ASX_ACTOR_MAILBOX_CAPACITY)
         return ASX_E_INVALID_ARGUMENT;
     if (asx_runtime_shared_state_refused_internal("actors")) return ASX_E_INVALID_STATE;
@@ -606,6 +609,7 @@ asx_status asx_actor_spawn(asx_actor_handle *out, asx_region_id region,
     s->panicked = 0;
     s->exit_reason = ASX_OK;
     s->evicted = 0u;
+    s->dropped = 0u;
     s->system_head = 0u;
     s->system_count = 0u;
     s->system_closed = 0;
@@ -679,6 +683,11 @@ uint32_t asx_actor_mailbox_count(asx_actor_handle actor) {
 uint64_t asx_actor_evicted_count(asx_actor_handle actor) {
     asx_actor_slot *s = actor_lookup(actor);
     return s != NULL ? s->evicted : 0u;
+}
+
+uint64_t asx_actor_dropped_count(asx_actor_handle actor) {
+    asx_actor_slot *s = actor_lookup(actor);
+    return s != NULL ? s->dropped : 0u;
 }
 
 asx_status asx_actor_exit_reason(asx_actor_handle actor) {
@@ -820,13 +829,22 @@ static asx_status try_cast_drop_oldest(asx_actor_slot *s, uint64_t msg) {
 
 asx_status asx_actor_try_cast(asx_actor_handle actor, uint64_t msg) {
     asx_actor_slot *s = actor_lookup(actor);
+    asx_status st;
 
     if (s == NULL) return ASX_E_INVALID_ARGUMENT;
     if (actor_stopping(s)) return ASX_E_DISCONNECTED;
     if (s->behavior.cast_overflow_policy == ASX_ACTOR_OVERFLOW_DROP_OLDEST) {
         return try_cast_drop_oldest(s, msg);
     }
-    return actor_try_send(s, ENV_CAST, msg);
+    st = actor_try_send(s, ENV_CAST, msg);
+    if (st == ASX_E_CHANNEL_FULL &&
+        s->behavior.cast_overflow_policy == ASX_ACTOR_OVERFLOW_DROP_NEW) {
+        asx_task_id self = asx_task_current();
+        s->dropped++;
+        if (self != ASX_INVALID_ID) asx_trace_user(self, "gen_server::cast_dropped_newest");
+        return ASX_OK;
+    }
+    return st;
 }
 
 asx_status asx_actor_try_info(asx_actor_handle actor, uint64_t msg) {

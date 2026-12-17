@@ -1348,6 +1348,216 @@ static void test_handles(void) {
     ASSERT(asx_supervisor_region(o.h) == ASX_INVALID_ID, "reset forgets every supervisor");
 }
 
+/* ------------------------------------------------------------------ */
+/* GH #8 acceptance: dynamic child addition + shared restart domains   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    owner *o;
+    asx_child_spec dyn_spec;
+    uint32_t add_after;
+    int added;
+    asx_status add_st;
+    uint32_t dyn_index;
+    asx_status dup_st;
+    asx_status bad_dep_st;
+} dyn_owner_ctx;
+
+static asx_status dyn_owner_poll(void *user_data, asx_task_id self) {
+    dyn_owner_ctx *ctx = (dyn_owner_ctx *)user_data;
+    owner *o = ctx->o;
+    if (!o->spawned) {
+        o->spawned = 1;
+        o->spawn_st = asx_supervisor_spawn(&o->h, o->region, &o->cfg, o->specs, o->n);
+        if (o->spawn_st != ASX_OK) return ASX_OK;
+    }
+    o->polls++;
+    if (!ctx->added) {
+        if (o->polls < ctx->add_after) return ASX_E_PENDING; /* yield while supervisor runs */
+        {
+            asx_child_spec bad_dep = ctx->dyn_spec;
+            ctx->added = 1;
+            /* Invalid dependency index is refused atomically. */
+            MUST_OK(asx_child_spec_depends_on(&bad_dep, 99u));
+            ctx->bad_dep_st = asx_supervisor_add_child(o->h, &bad_dep, NULL);
+            /* Valid dynamic admission succeeds. */
+            ctx->add_st = asx_supervisor_add_child(o->h, &ctx->dyn_spec, &ctx->dyn_index);
+            /* Duplicate child name is refused atomically. */
+            ctx->dup_st = asx_supervisor_add_child(o->h, &ctx->dyn_spec, NULL);
+        }
+    }
+    o->join_st = asx_supervisor_join(o->h, self, &o->report);
+    if (o->join_st == ASX_E_PENDING) return ASX_E_PENDING;
+    o->joined = 1;
+    return ASX_OK;
+}
+
+static void test_gh8_dynamic_child_addition_and_validation(void) {
+    owner o;
+    dyn_owner_ctx ctx;
+    behaviour initial;
+    behaviour dynamic_child;
+    asx_task_id tid = ASX_INVALID_ID;
+    asx_budget b = asx_budget_from_polls(4000);
+    const asx_supervisor_completion *c;
+
+    NEEDS_CHILD_REGIONS(2);
+    setup();
+    memset(&initial, 0, sizeof(initial));
+    memset(&dynamic_child, 0, sizeof(dynamic_child));
+    initial.yields = 8u;
+    initial.result = ASX_OK;
+    dynamic_child.result = ASX_E_INVALID_STATE;
+    dynamic_child.fail_below = 2u; /* fails gen 1, succeeds gen 2 */
+    dynamic_child.later = ASX_OK;
+
+    owner_init(&o, 2u);
+    o.region = g_owner_region;
+    add_child(&o, "initial", ASX_CHILD_TRANSIENT, &initial);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.o = &o;
+    ctx.add_after = 2u;
+    asx_child_spec_init(&ctx.dyn_spec, "dynamic_worker", ASX_CHILD_TRANSIENT, start_child,
+                        &dynamic_child);
+
+    MUST_OK(asx_task_spawn(g_owner_region, dyn_owner_poll, &ctx, &tid));
+    MUST_OK(asx_scheduler_run(g_root, &b));
+
+    ASSERT(o.spawn_st == ASX_OK && o.joined && o.join_st == ASX_OK, "owner spawned and joined");
+    ASSERT(ctx.bad_dep_st == ASX_E_INVALID_ARGUMENT, "unknown dynamic dep refused");
+    ASSERT(ctx.add_st == ASX_OK && ctx.dyn_index == 1u, "dynamic child admitted at index 1");
+    ASSERT(ctx.dup_st == ASX_E_NAME_CONFLICT, "duplicate dynamic child name refused");
+    ASSERT(asx_supervisor_child_count(o.h) == 2u, "supervisor tracks both static and dynamic");
+    ASSERT(initial.started == 1u && dynamic_child.started == 2u,
+           "dynamic child started and restarted once after failure");
+    ASSERT(initial.order < dynamic_child.order, "initial started before dynamic child");
+    ASSERT(o.report.outcome == ASX_OUTCOME_OK && o.report.restart_batches == 1u &&
+               o.report.started == 3u && o.report.joined == 3u,
+           "exact start/restart/join counts");
+    c = completion_of(&o, 1u);
+    ASSERT(c != NULL && c->generation.number == 2u && c->outcome == ASX_OUTCOME_OK,
+           "dynamic child's second generation completed cleanly");
+    ASSERT(asx_supervisor_add_child(o.h, &ctx.dyn_spec, NULL) == ASX_E_INVALID_STATE,
+           "finished supervisor refuses late dynamic child additions");
+}
+
+static void test_gh8_shared_restart_domain_across_supervisors_and_escalation(void) {
+    asx_shared_restart_domain domain;
+    asx_region_id owner_a = ASX_INVALID_ID;
+    asx_region_id owner_b = ASX_INVALID_ID;
+    owner oa;
+    owner ob;
+    dyn_owner_ctx ctx_a;
+    behaviour a_static;
+    behaviour a_dyn;
+    behaviour b_worker;
+    asx_task_id ta = ASX_INVALID_ID;
+    asx_task_id tb = ASX_INVALID_ID;
+    asx_budget run_budget = asx_budget_from_polls(8000);
+    asx_cancel_reason reason_a;
+    asx_cancel_reason reason_b;
+    uint64_t total_batches;
+    uint32_t shared_limit_hits;
+
+    /* Needs root + 2 owners + 2 supervisors + 3 child generations = 8 regions. */
+    if ((unsigned)ASX_MAX_REGIONS < 8u) {
+        printf("  SKIP: needs 8 regions, this build has %u\n", (unsigned)ASX_MAX_REGIONS);
+        g_skip++;
+        return;
+    }
+
+    setup();
+    /* Uninitialized domain is rejected at spawn. */
+    memset(&domain, 0, sizeof(domain));
+    owner_init(&oa, 5u);
+    oa.cfg.shared_restarts = &domain;
+    memset(&a_static, 0, sizeof(a_static));
+    add_child(&oa, "s", ASX_CHILD_TRANSIENT, &a_static);
+    {
+        asx_supervisor_handle bad_h;
+        ASSERT(asx_supervisor_spawn(&bad_h, g_owner_region, &oa.cfg, oa.specs, oa.n) ==
+                   ASX_E_INVALID_ARGUMENT,
+               "uninitialized shared restart domain refused");
+    }
+
+    /* Shared domain allows at most 2 restarts total across BOTH supervisors,
+     * even though each supervisor's local max_restarts is 5. Reuse
+     * g_owner_region as owner_a so peak live regions (root + 2 owners +
+     * 2 supervisors + 3 concurrent children = 8) fits default ASX_MAX_REGIONS. */
+    ASSERT(asx_shared_restart_domain_init(&domain, 2u, 60000000000u) == ASX_OK,
+           "shared restart domain init");
+    owner_a = g_owner_region;
+    MUST_OK(asx_region_open_child(g_root, &owner_b));
+
+    memset(&a_static, 0, sizeof(a_static));
+    memset(&a_dyn, 0, sizeof(a_dyn));
+    memset(&b_worker, 0, sizeof(b_worker));
+    /* a_static fails once then stays alive; a_dyn fails repeatedly; b_worker fails repeatedly. */
+    a_static.result = ASX_E_INVALID_STATE;
+    a_static.fail_below = 2u;
+    a_static.later = ASX_OK;
+    a_dyn.yields = 1u;
+    a_dyn.result = ASX_E_INVALID_STATE;
+    b_worker.yields = 2u;
+    b_worker.result = ASX_E_INVALID_STATE;
+
+    owner_init(&oa, 5u);
+    oa.region = owner_a;
+    oa.cfg.name = "sup_a";
+    oa.cfg.escalation = ASX_ESCALATION_ESCALATE;
+    oa.cfg.shared_restarts = &domain;
+    add_child(&oa, "a_static", ASX_CHILD_TRANSIENT, &a_static);
+
+    memset(&ctx_a, 0, sizeof(ctx_a));
+    ctx_a.o = &oa;
+    ctx_a.add_after = 2u;
+    asx_child_spec_init(&ctx_a.dyn_spec, "a_dyn", ASX_CHILD_TRANSIENT, start_child, &a_dyn);
+
+    owner_init(&ob, 5u);
+    ob.region = owner_b;
+    ob.cfg.name = "sup_b";
+    ob.cfg.escalation = ASX_ESCALATION_ESCALATE;
+    ob.cfg.shared_restarts = &domain;
+    add_child(&ob, "b_worker", ASX_CHILD_TRANSIENT, &b_worker);
+
+    MUST_OK(asx_task_spawn(owner_a, dyn_owner_poll, &ctx_a, &ta));
+    MUST_OK(asx_task_spawn(owner_b, owner_poll, &ob, &tb));
+    MUST_OK(asx_scheduler_run(g_root, &run_budget));
+
+    ASSERT(oa.joined && ob.joined, "both supervisor owners joined cleanly");
+    ASSERT(ctx_a.add_st == ASX_OK, "dynamic child admitted into sup_a");
+    total_batches = oa.report.restart_batches + ob.report.restart_batches;
+    ASSERT(total_batches == 2u, "shared domain capped combined restarts at exactly 2");
+    ASSERT(domain.total_recorded == 2u && domain.total_refused >= 1u,
+           "shared domain recorded 2 restarts and refused exhaustion");
+    ASSERT(asx_shared_restart_domain_count(&domain, now_ns()) == 2u,
+           "sliding window reflects 2 recent restarts");
+
+    shared_limit_hits = (uint32_t)(oa.report.outcome == ASX_OUTCOME_ERR &&
+                                   oa.report.error == ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT) +
+                        (uint32_t)(ob.report.outcome == ASX_OUTCOME_ERR &&
+                                   ob.report.error == ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT);
+    ASSERT(shared_limit_hits == 2u,
+           "both supervisors fail with ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT once budget spent");
+    ASSERT(oa.report.escalations == 1u && ob.report.escalations == 1u,
+           "both escalated on shared restart limit exhaustion");
+    ASSERT(asx_region_get_cancel_reason(owner_a, &reason_a) == ASX_OK &&
+               reason_a.kind == ASX_CANCEL_FAIL_FAST,
+           "owner_a region cancelled FailFast");
+    ASSERT(asx_region_get_cancel_reason(owner_b, &reason_b) == ASX_OK &&
+               reason_b.kind == ASX_CANCEL_FAIL_FAST,
+           "owner_b region cancelled FailFast");
+    ASSERT(!asx_supervisor_is_alive(oa.h) && asx_supervisor_finished(oa.h) &&
+               !asx_supervisor_is_alive(ob.h) && asx_supervisor_finished(ob.h),
+           "both supervisors finished cleanly");
+    ASSERT(oa.report.started == oa.report.joined && ob.report.started == ob.report.joined,
+           "every started generation was cleanly drained and joined (zero leaked resources)");
+
+    asx_shared_restart_domain_reset(&domain);
+    ASSERT(asx_shared_restart_domain_count(&domain, now_ns()) == 0u, "domain reset clears window");
+}
+
 int main(void) {
     printf("test_supervisor:\n");
 
@@ -1394,6 +1604,8 @@ int main(void) {
 
     RUN(test_reset_after_heavy_use_leaves_no_stale_state);
     RUN(test_handles);
+    RUN(test_gh8_dynamic_child_addition_and_validation);
+    RUN(test_gh8_shared_restart_domain_across_supervisors_and_escalation);
 
     printf("\n  %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
     return g_fail ? 1 : 0;

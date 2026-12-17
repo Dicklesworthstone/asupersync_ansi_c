@@ -296,6 +296,7 @@ typedef struct {
     int joined;
     int dropped;
     int region_named;
+    uint32_t n_children;
     it_sup_child children[ASX_SUPERVISOR_MAX_CHILDREN];
     /* The registry of its children's names, as twin_run gives each
      * supervisor one when a child registers (DSL §3.8). */
@@ -303,6 +304,12 @@ typedef struct {
 } it_supervisor;
 
 #define IT_MAX_SUPERVISORS ASX_MAX_SUPERVISORS
+#define IT_MAX_SHARED_DOMAINS 4u
+
+typedef struct {
+    const char *name;
+    asx_shared_restart_domain domain;
+} it_shared_domain;
 
 /* A cancel reason captured when its event was emitted. */
 typedef struct {
@@ -356,6 +363,8 @@ static uint32_t g_n_servers;
 
 static it_supervisor g_sups[IT_MAX_SUPERVISORS];
 static uint32_t g_n_sups;
+static it_shared_domain g_shared_domains[IT_MAX_SHARED_DOMAINS];
+static uint32_t g_n_shared_domains;
 
 static it_event g_events[IT_MAX_EVENTS];
 
@@ -4453,6 +4462,9 @@ static const asx_actor_behavior g_counter_behavior = {
 static const asx_actor_behavior g_latest_behavior = {
     NULL,       counter_cast, counter_call, NULL, NULL, NULL, ASX_ACTOR_OVERFLOW_DROP_OLDEST,
     server_info};
+/* `drop_new`: a counter that drops incoming casts when full without disturbing queued messages. */
+static const asx_actor_behavior g_drop_new_behavior = {
+    NULL, counter_cast, counter_call, NULL, NULL, NULL, ASX_ACTOR_OVERFLOW_DROP_NEW, server_info};
 static const asx_actor_behavior g_budgets_behavior = {probe_init,
                                                       counter_cast,
                                                       counter_call,
@@ -4496,6 +4508,7 @@ static int exec_server(it_task *t, uint32_t step, uint32_t idx, const char *op, 
         uint64_t mailbox = 0;
         if (behavior != NULL && strcmp(behavior, "counter") == 0) b = &g_counter_behavior;
         if (behavior != NULL && strcmp(behavior, "latest") == 0) b = &g_latest_behavior;
+        if (behavior != NULL && strcmp(behavior, "drop_new") == 0) b = &g_drop_new_behavior;
         if (behavior != NULL && strcmp(behavior, "budgets") == 0) b = &g_budgets_behavior;
         if (behavior != NULL && strcmp(behavior, "budgets_stop") == 0) {
             b = &g_budgets_stop_behavior;
@@ -4542,7 +4555,8 @@ static int exec_server(it_task *t, uint32_t step, uint32_t idx, const char *op, 
         return 1;
     }
     if (strcmp(op, "cast") != 0 && strcmp(op, "call") != 0 && strcmp(op, "server_stop") != 0 &&
-        strcmp(op, "try_cast") != 0 && strcmp(op, "server_evicted") != 0) {
+        strcmp(op, "try_cast") != 0 && strcmp(op, "server_evicted") != 0 &&
+        strcmp(op, "server_dropped") != 0) {
         return 0;
     }
     srv = server_by_name(it_str(step, "server"));
@@ -4567,6 +4581,12 @@ static int exec_server(it_task *t, uint32_t step, uint32_t idx, const char *op, 
         /* h.evicted_count() (:1153): the casts DropOldest evicted. */
         observe(t, idx, op, status_node(ASX_OK),
                 asx_json_new_u64(g_out, asx_actor_evicted_count(srv->handle)));
+        return 1;
+    }
+    if (strcmp(op, "server_dropped") == 0) {
+        /* Casts dropped under DROP_NEW overflow policy. */
+        observe(t, idx, op, status_node(ASX_OK),
+                asx_json_new_u64(g_out, asx_actor_dropped_count(srv->handle)));
         return 1;
     }
     if (t->phase == 0u) {
@@ -4650,6 +4670,7 @@ static const char *supervisor_error_name(asx_supervisor_error e) {
     case ASX_SUPERVISOR_ERR_GENERATION_EXHAUSTED: return "GenerationExhausted";
     case ASX_SUPERVISOR_ERR_ESCALATION: return "Escalation";
     case ASX_SUPERVISOR_ERR_REGISTRATION: return "Registration";
+    case ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT: return "SharedRestartLimit";
     case ASX_SUPERVISOR_ERR_NONE: break;
     }
     return NULL;
@@ -4798,6 +4819,51 @@ static int exec_supervisor(it_task *t, asx_task_id self, uint32_t step, uint32_t
                 cfg.storm_threshold = (double)milli / 1000.0;
             }
         }
+        /* Optional `shared_restart_domain`: lookup or create a named shared
+         * restart domain across multiple supervisors in the scenario. */
+        {
+            uint32_t sd = asx_json_get(g_in, step, "shared_restart_domain");
+            if (sd != ASX_JSON_NONE) {
+                const char *sd_name = it_str(sd, "name");
+                uint64_t sd_max = 0u;
+                uint64_t sd_win = 0u;
+                uint32_t j;
+                asx_shared_restart_domain *dom = NULL;
+                if (sd_name == NULL) {
+                    it_fail_task(t, idx, "shared_restart_domain needs a name");
+                    *out = STEP_END;
+                    return 1;
+                }
+                for (j = 0u; j < g_n_shared_domains; j++) {
+                    if (strcmp(g_shared_domains[j].name, sd_name) == 0) {
+                        dom = &g_shared_domains[j].domain;
+                        break;
+                    }
+                }
+                if (dom == NULL) {
+                    if (g_n_shared_domains >= IT_MAX_SHARED_DOMAINS ||
+                        !asx_json_u64(g_in, asx_json_get(g_in, sd, "max_restarts"), &sd_max) ||
+                        sd_max > UINT32_MAX ||
+                        !asx_json_u64(g_in, asx_json_get(g_in, sd, "window_ns"), &sd_win)) {
+                        it_fail_task(t, idx,
+                                     "new shared_restart_domain needs max_restarts and window_ns");
+                        *out = STEP_END;
+                        return 1;
+                    }
+                    g_shared_domains[g_n_shared_domains].name = sd_name;
+                    st =
+                        asx_shared_restart_domain_init(&g_shared_domains[g_n_shared_domains].domain,
+                                                       (uint32_t)sd_max, sd_win);
+                    if (st != ASX_OK) {
+                        it_fail_task(t, idx, "invalid shared_restart_domain parameters");
+                        *out = STEP_END;
+                        return 1;
+                    }
+                    dom = &g_shared_domains[g_n_shared_domains++].domain;
+                }
+                cfg.shared_restarts = dom;
+            }
+        }
         if (strcmp(policy, "one_for_one") == 0) {
             cfg.strategy = ASX_SUPERVISOR_ONE_FOR_ONE;
         } else if (strcmp(policy, "one_for_all") == 0) {
@@ -4903,6 +4969,7 @@ static int exec_supervisor(it_task *t, asx_task_id self, uint32_t step, uint32_t
             *out = STEP_END;
             return 1;
         }
+        sv->n_children = n;
         g_n_sups++;
         id = asx_supervisor_task(sv->handle);
         if (id != ASX_INVALID_ID) {
@@ -4929,6 +4996,38 @@ static int exec_supervisor(it_task *t, asx_task_id self, uint32_t step, uint32_t
             sv->task = g_n_tasks++;
         }
         observe_status(t, idx, op, ASX_OK);
+        return 1;
+    }
+    if (strcmp(op, "supervisor_add_child") == 0) {
+        const char *sup_name = it_str(step, "supervisor");
+        uint32_t c = asx_json_get(g_in, step, "child");
+        const char *child_name = it_str(c, "name");
+        const char *mode = it_str(c, "mode");
+        uint32_t program = asx_json_get(g_in, c, "program");
+        asx_child_restart restart = ASX_CHILD_PERMANENT;
+        asx_child_spec spec;
+        uint32_t out_idx = 0u;
+        sv = sup_by_name(sup_name);
+        if (mode != NULL && strcmp(mode, "transient") == 0) restart = ASX_CHILD_TRANSIENT;
+        if (mode != NULL && strcmp(mode, "temporary") == 0) restart = ASX_CHILD_TEMPORARY;
+        if (sv == NULL || sv->joined || child_name == NULL || mode == NULL ||
+            (restart == ASX_CHILD_PERMANENT && strcmp(mode, "permanent") != 0) ||
+            asx_json_type_of(g_in, program) != ASX_JSON_ARRAY ||
+            sv->n_children >= ASX_SUPERVISOR_MAX_CHILDREN) {
+            it_fail_task(t, idx,
+                         "supervisor_add_child needs a live supervisor and a valid child spec");
+            *out = STEP_END;
+            return 1;
+        }
+        sv->children[sv->n_children].name = child_name;
+        sv->children[sv->n_children].program = program;
+        sv->children[sv->n_children].sup = (uint32_t)(sv - g_sups);
+        asx_child_spec_init(&spec, child_name, restart, it_start_generation,
+                            &sv->children[sv->n_children]);
+        (void)parse_budget(asx_json_get(g_in, c, "shutdown_budget"), &spec.shutdown_budget);
+        st = asx_supervisor_add_child(sv->handle, &spec, &out_idx);
+        if (st == ASX_OK) sv->n_children++;
+        observe_status(t, idx, op, st);
         return 1;
     }
     if (strcmp(op, "supervisor_join") == 0) {
@@ -6540,6 +6639,7 @@ static asx_status conformance_run(const asx_json_doc *in, uint32_t scenario, asx
     g_n_monitors = 0;
     g_n_links = 0;
     g_n_sups = 0;
+    g_n_shared_domains = 0;
     g_n_regions = 0;
     g_n_events = 0;
     g_n_paths = 0;

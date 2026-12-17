@@ -49,8 +49,8 @@ The port targets asupersync commit `5e60b1c4c` (2026-10).
 - **Known differences, open:** none in what the scenario language expresses ([`docs/SCENARIO_DSL_V2.md`](docs/SCENARIO_DSL_V2.md) §7 lists the closed ones). That bounds the claim to the language's reach. The Variant and Partial rows of [`docs/C_REFINEMENT_MAP.md`](docs/C_REFINEMENT_MAP.md) list the rest rule by rule: rulings where C follows Rust against the formal spec (mask nesting depth, when a region enters Draining), liveness properties with finite-run evidence only, laws without combinator-level tests, and capability checks that exist only on the opt-in Cx layer. The two owner-decision drifts the 2026-10-12 audit found, the leak-response default and the cancel-kind ordinals, are closed (DEC-007, DEC-006).
 - **Not compared with Rust; tested in C only:** networking, files, processes and HTTP; live, non-lab scheduling.
 - **Not ported:**
-  - actors: the plain `Actor` trait, system messages, overflow policies, names, monitors and links;
-  - supervision: dynamic supervisors with shared restart domains, a child's shutdown budget on region finalizers (it reaches the tasks of a drained generation), region cleanup outcomes (the legacy boot-only `CompiledSupervisor::spawn` path is excluded);
+  - actors: the plain Rust `Actor` trait (GenServer mailboxes, system messages, overflow policies `REJECT`/`DROP_OLDEST`/`DROP_NEW`, names, monitors, and links are ported and unit/conformance tested);
+  - supervision: supervisor-level `ManagedSupervisorError::Cleanup` mapping and the legacy boot-only `CompiledSupervisor::spawn` path (dynamic child addition via `asx_supervisor_add_child`, shared restart domains via `asx_shared_restart_domain`, and child `shutdown_budget` enforcement on region finalizers are ported);
   - I/O: kqueue, IOCP and io_uring reactors, and Windows native I/O.
 
   The module-by-module accounting is in [`docs/RUST_EXPORTED_SURFACE_INVENTORY.md`](docs/RUST_EXPORTED_SURFACE_INVENTORY.md) §11 and, per semantic unit, in [`docs/FEATURE_PARITY.md`](docs/FEATURE_PARITY.md).

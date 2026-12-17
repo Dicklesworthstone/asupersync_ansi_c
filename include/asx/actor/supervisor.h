@@ -90,16 +90,20 @@
  * waits until the supervisor is cancelled or the name's deadline passes,
  * as in Rust; it is meant for a name another supervisor or task holds.
  *
- * Not in the C model, with the reason for each:
- *   - shared restart domains: Rust attaches one only from its dynamic
- *     supervisor (cx/dynamic_supervisor.rs; set_shared_restarts is
- *     pub(crate)), a separate module this port does not have, so the
- *     SharedRestartLimit error is unreachable through the managed
- *     supervisor;
+ * Supported dynamic/shared extensions beyond the static compiled model:
+ *   - shared restart domains (`asx_shared_restart_domain`, attached via
+ *     `asx_supervisor_config.shared_restarts`): shares one sliding restart
+ *     intensity window across multiple supervisors and dynamic children,
+ *     reporting `ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT` on exhaustion;
+ *   - dynamic child addition (`asx_supervisor_add_child`): admits a new child
+ *     into a running supervisor under the same strategy, shutdown budget,
+ *     name registry, and shared restart accounting;
  *   - a child's shutdown budget (`asx_child_spec.shutdown_budget`) tightens
  *     the drained generation's region ceiling (and its sub-regions' ceilings)
  *     for both cancelled tasks and region finalizers (BudgetedFinalizer
  *     deadline/poll-quota enforcement);
+ *
+ * Still distinct from Rust's full supervision module:
  *   - region cleanup outcomes (ManagedSupervisorError::Cleanup and
  *     SupervisorCleanup): the region records finalizer outcomes in
  *     asx_region_get_close_outcome() and asx_region_get_finalization_report();
@@ -258,6 +262,32 @@ ASX_API void asx_child_spec_init(asx_child_spec *spec, const char *name, asx_chi
 ASX_API ASX_MUST_USE asx_status asx_child_spec_depends_on(asx_child_spec *spec, uint32_t dep_index);
 
 /* -------------------------------------------------------------------
+ * Shared restart domain (Rust DynamicSupervisor shared restart window)
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t max_restarts; /* at most ASX_SUPERVISOR_MAX_RESTARTS */
+    uint64_t window_ns;
+    uint64_t restarts[ASX_SUPERVISOR_MAX_RESTARTS];
+    uint32_t n_restarts;
+    uint64_t total_recorded;
+    uint64_t total_refused;
+    int initialized;
+} asx_shared_restart_domain;
+
+/* Initialize a caller-owned shared restart domain. */
+ASX_API ASX_MUST_USE asx_status asx_shared_restart_domain_init(asx_shared_restart_domain *domain,
+                                                               uint32_t max_restarts,
+                                                               uint64_t window_ns);
+
+/* Count recorded restarts in `domain` within [now - window_ns, now]. */
+ASX_API uint32_t asx_shared_restart_domain_count(const asx_shared_restart_domain *domain,
+                                                 asx_time now);
+
+/* Reset restart history in `domain` while keeping its limits. */
+ASX_API void asx_shared_restart_domain_reset(asx_shared_restart_domain *domain);
+
+/* -------------------------------------------------------------------
  * Configuration
  * ------------------------------------------------------------------- */
 
@@ -280,6 +310,9 @@ typedef struct {
      * NULL when no child registers; a child that registers without one is
      * refused, as Rust's UnsupportedRegistration is. */
     asx_name_registry *registry;
+    /* Optional shared restart domain shared across multiple supervisors or
+     * dynamic children (NULL for supervisor-local intensity only). */
+    asx_shared_restart_domain *shared_restarts;
 } asx_supervisor_config;
 
 /* A config with Rust SupervisionConfig::new's defaults: ONE_FOR_ONE,
@@ -307,7 +340,9 @@ typedef enum {
      * ASX_E_NAME_CONFLICT (NameTaken), ASX_E_NOT_FOUND (the lease no longer
      * owned the name) or ASX_E_TIMED_OUT (the wait's deadline passed). Its
      * start function did not run. */
-    ASX_SUPERVISOR_ERR_REGISTRATION = 8
+    ASX_SUPERVISOR_ERR_REGISTRATION = 8,
+    /* Shared restart domain intensity exhausted (Rust SharedRestartLimit). */
+    ASX_SUPERVISOR_ERR_SHARED_RESTART_LIMIT = 9
 } asx_supervisor_error;
 
 /* The latest generation of a child to end (Rust ManagedChildCompletion). */
@@ -404,6 +439,18 @@ ASX_API int asx_supervisor_is_alive(asx_supervisor_handle sup);
  * ASX_OK, whatever its task's own outcome (a cancel of its region after
  * its first poll does not take the report back). */
 ASX_API int asx_supervisor_finished(asx_supervisor_handle sup);
+
+/* Dynamically add a child spec to a running supervisor (bounded by
+ * ASX_SUPERVISOR_MAX_CHILDREN). Fails atomically on duplicate names, invalid
+ * dependencies, missing registry, full child table, or an ended/finishing
+ * supervisor. On ASX_OK, writes the new child's index to *out_child_index
+ * (if non-NULL) and wakes the controller to start it. */
+ASX_API ASX_MUST_USE asx_status asx_supervisor_add_child(asx_supervisor_handle sup,
+                                                         const asx_child_spec *spec,
+                                                         uint32_t *out_child_index);
+
+/* Current number of compiled + dynamically added children (0 if stale). */
+ASX_API uint32_t asx_supervisor_child_count(asx_supervisor_handle sup);
 
 /* Reset all supervisor state (asx_runtime_reset calls it). */
 ASX_API void asx_supervisor_reset(void);

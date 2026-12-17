@@ -14,6 +14,8 @@
 #include <asx/actor/actor.h>
 #include <asx/core/budget.h>
 #include <asx/core/cancel.h>
+#include <asx/link/link.h>
+#include <asx/monitor/monitor.h>
 #include <asx/runtime/lab.h>
 #include <asx/runtime/runtime.h>
 #include <asx/runtime/trace.h>
@@ -2129,6 +2131,207 @@ static void test_reset_after_heavy_use_leaves_no_stale_state(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* GH #8 acceptance: overflow policies, cancel blocked sender, system  */
+/* lane delivery order, and named actor stop/recreate generation checks*/
+/* ------------------------------------------------------------------ */
+
+static asx_status gh8_peer_poll(void *user_data, asx_task_id self) {
+    int *release = (int *)user_data;
+    if (*release) return ASX_OK;
+    MUST_OK(asx_task_park(self));
+    return ASX_E_PENDING;
+}
+
+static void test_gh8_overflow_policies_cancel_blocked_sender_and_system_lane_order(void) {
+    rec_state s;
+    inf_state inf;
+    asx_actor_behavior bad_beh = g_rec;
+    asx_actor_behavior inf_drop_new = g_inf;
+    asx_actor_handle h;
+    asx_region_id sender_r;
+    client blocked;
+    asx_task_id peer = ASX_INVALID_ID;
+    asx_monitor_ref mref = 0u;
+    int peer_release = 0;
+
+    /* 1. Invalid overflow policy is rejected at spawn. */
+    setup();
+    bad_beh.cast_overflow_policy = (asx_actor_overflow_policy)9;
+    memset(&s, 0, sizeof(s));
+    ASSERT(asx_actor_spawn(&h, g_root, &bad_beh, &s, 2) == ASX_E_INVALID_ARGUMENT,
+           "invalid overflow policy refused");
+
+    /* 2. REJECT policy: full mailbox refuses try_cast; cancelling a blocked
+     *    cast sender releases its reservation cleanly so full capacity remains. */
+    setup();
+    sender_r = child_region();
+    h = spawn_rec_policy(g_root, &s, 1, ASX_ACTOR_OVERFLOW_REJECT);
+    ASSERT(asx_actor_try_cast(h, 10u) == ASX_OK, "fill cap-1 mailbox");
+    ASSERT(asx_actor_try_cast(h, 11u) == ASX_E_CHANNEL_FULL, "REJECT refuses full mailbox");
+    ASSERT(asx_actor_evicted_count(h) == 0u && asx_actor_dropped_count(h) == 0u,
+           "REJECT neither evicts nor drops");
+
+    memset(&blocked, 0, sizeof(blocked));
+    client_add(&blocked, CL_CAST, 99u);
+    client_start(&blocked, h, sender_r);
+    run(sender_r); /* sender parks waiting on the full mailbox */
+    ASSERT(blocked.steps[0].status == ASX_E_PENDING, "sender is blocked on full mailbox");
+    cancel(sender_r);
+    run(sender_r);
+    ASSERT(blocked.steps[0].status == ASX_E_CANCELLED,
+           "cancelled blocked sender exits cleanly with ASX_E_CANCELLED");
+    /* Drain queued 10u, then verify full capacity (1) is completely intact (no lost permit). */
+    run(g_root);
+    ASSERT(s.casts == 1u && s.log[0] == 10u, "only original cast ran; cancelled cast never sent");
+    ASSERT(asx_actor_try_cast(h, 20u) == ASX_OK, "full capacity available after cancelled sender");
+    ASSERT(asx_actor_try_cast(h, 21u) == ASX_E_CHANNEL_FULL, "capacity bound unchanged");
+    run(g_root);
+    ASSERT(s.casts == 2u && s.log[1] == 20u, "post-cancel cast delivered deterministically");
+
+    /* 3. DROP_OLDEST policy: deterministic FIFO eviction with exact count. */
+    setup();
+    h = spawn_rec_policy(g_root, &s, 2, ASX_ACTOR_OVERFLOW_DROP_OLDEST);
+    MUST_OK(asx_actor_try_cast(h, 1u));
+    MUST_OK(asx_actor_try_cast(h, 2u));
+    ASSERT(asx_actor_try_cast(h, 3u) == ASX_OK, "DROP_OLDEST accepts incoming");
+    ASSERT(asx_actor_evicted_count(h) == 1u && asx_actor_dropped_count(h) == 0u,
+           "evicted_count incremented");
+    run(g_root);
+    ASSERT(s.casts == 2u && s.log[0] == 2u && s.log[1] == 3u, "newest two preserved in order");
+
+    /* 4. DROP_NEW policy + live monitor DOWN delivered ahead of full mailbox. */
+    setup();
+    sender_r = child_region();
+    inf_drop_new.cast_overflow_policy = ASX_ACTOR_OVERFLOW_DROP_NEW;
+    memset(&inf, 0, sizeof(inf));
+    MUST_OK(asx_actor_spawn(&h, g_root, &inf_drop_new, &inf, 2));
+    MUST_OK(asx_task_spawn(sender_r, gh8_peer_poll, &peer_release, &peer));
+    MUST_OK(asx_monitor_establish_server(h, peer, &mref));
+    ASSERT(mref != 0u, "monitor ref allocated");
+    /* Let server init and peer park. */
+    run(g_root);
+    ASSERT(inf.n == 0u, "idle before traffic");
+
+    /* Fill mailbox and overflow under DROP_NEW while server is parked. */
+    ASSERT(asx_actor_try_cast(h, 10u) == ASX_OK, "slot 1");
+    ASSERT(asx_actor_try_cast(h, 20u) == ASX_OK, "slot 2 (now full)");
+    ASSERT(asx_actor_try_cast(h, 30u) == ASX_OK, "DROP_NEW drops 30 cleanly");
+    ASSERT(asx_actor_try_cast(h, 40u) == ASX_OK, "DROP_NEW drops 40 cleanly");
+    ASSERT(asx_actor_dropped_count(h) == 2u && asx_actor_evicted_count(h) == 0u,
+           "dropped_count == 2, evicted_count == 0");
+    ASSERT(asx_actor_mailbox_count(h) == 2u, "mailbox keeps original 2 entries");
+
+    /* Complete monitored peer in its own region BEFORE polling server, so DOWN
+     * enters the system lane while the mailbox is full. */
+    peer_release = 1;
+    MUST_OK(asx_task_wake(peer));
+    run(sender_r);
+    ASSERT(asx_actor_mailbox_count(h) == 2u, "server mailbox still full when DOWN arrives");
+    run(g_root);
+
+    ASSERT(inf.n == 3u, "DOWN plus 2 retained casts delivered");
+    ASSERT(inf.systems == 1u && inf.last_system.kind == ASX_ACTOR_INFO_DOWN &&
+               inf.last_system.ref == mref && asx_handle_same_entity(inf.last_system.task, peer) &&
+               inf.last_system.reason.severity == ASX_OUTCOME_OK,
+           "exact monitor DOWN delivered via system lane");
+    ASSERT(inf.seq[0] == 3000u + mref && inf.seq[1] == 1010u && inf.seq[2] == 1020u,
+           "system-lane DOWN precedes full-mailbox casts 10 and 20; dropped 30/40 never arrive");
+    ASSERT(asx_monitor_count() == 0u, "fired server monitor cleaned up cleanly");
+}
+
+static void test_gh8_stop_recreate_named_actor_generation_and_stale_identities(void) {
+    asx_name_registry reg;
+    asx_named_actor gen1;
+    asx_named_actor gen2;
+    rec_state s1;
+    rec_state s2;
+    asx_region_id r;
+    asx_task_id obs1 = ASX_INVALID_ID;
+    asx_task_id obs2 = ASX_INVALID_ID;
+    asx_task_id gen1_tid = ASX_INVALID_ID;
+    asx_task_id gen2_tid = ASX_INVALID_ID;
+    asx_task_id where_tid = ASX_INVALID_ID;
+    asx_monitor_ref mon1 = 0u;
+    asx_monitor_ref mon2 = 0u;
+    asx_link_ref link1 = 0u;
+    asx_down d1;
+    asx_down d2;
+    int hold_obs = 0;
+
+    setup();
+    r = child_region();
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    MUST_OK(asx_name_registry_init(&reg));
+
+    /* Two live observer tasks that stay alive across both generations. */
+    MUST_OK(asx_task_spawn(r, gh8_peer_poll, &hold_obs, &obs1));
+    MUST_OK(asx_task_spawn(r, gh8_peer_poll, &hold_obs, &obs2));
+
+    /* Spawn generation 1 named "svc" and attach monitor (obs1) + trapping link (obs2). */
+    MUST_OK(asx_actor_spawn_named(&gen1, &reg, "svc", r, &g_rec, &s1, 2u, 10u));
+    MUST_OK(asx_actor_task_id(gen1.actor, &gen1_tid));
+    MUST_OK(asx_monitor_establish(obs1, gen1_tid, &mon1));
+    MUST_OK(asx_link_establish(obs2, gen1_tid, ASX_EXIT_TRAP, &link1));
+    run(r);
+    ASSERT(asx_name_whereis(&reg, "svc", &where_tid) == ASX_OK && where_tid == gen1_tid,
+           "whereis resolves to generation 1");
+
+    /* Stop generation 1, leave observer DOWN/EXIT notifications UNCOLLECTED (pending),
+     * release name, and immediately recreate "svc" as generation 2. */
+    MUST_OK(asx_actor_stop(gen1.actor));
+    run(r);
+    ASSERT(!asx_actor_is_alive(gen1.actor), "generation 1 stopped");
+    MUST_OK(asx_named_actor_release_name(&gen1, &reg, 20u));
+    ASSERT(asx_name_whereis(&reg, "svc", &where_tid) == ASX_E_NOT_FOUND, "name freed");
+
+    MUST_OK(asx_actor_spawn_named(&gen2, &reg, "svc", r, &g_rec, &s2, 2u, 30u));
+    MUST_OK(asx_actor_task_id(gen2.actor, &gen2_tid));
+    ASSERT(gen2_tid != gen1_tid, "recreated actor has a fresh task identity");
+    ASSERT(gen2.actor.slot != gen1.actor.slot || gen2.actor.generation != gen1.actor.generation,
+           "recreated actor handle identity differs from generation 1");
+    MUST_OK(asx_monitor_establish(obs2, gen2_tid, &mon2));
+    ASSERT(mon2 != mon1, "distinct monitor ref for generation 2");
+    run(r);
+
+    /* Stale generation 1 identities MUST fail while generation 2 operates normally. */
+    ASSERT(asx_actor_try_cast(gen1.actor, 1u) == ASX_E_DISCONNECTED,
+           "gen1 handle cannot send to recreated actor");
+    ASSERT(asx_actor_try_info(gen1.actor, 1u) == ASX_E_DISCONNECTED, "gen1 info refused");
+    ASSERT(asx_name_unregister_owned(&reg, &gen1.lease, 31u) == ASX_E_PERMISSION_DENIED,
+           "stale gen1 lease cannot unregister gen2");
+    ASSERT(asx_name_whereis(&reg, "svc", &where_tid) == ASX_OK && where_tid == gen2_tid,
+           "whereis resolves exclusively to generation 2");
+    ASSERT(asx_actor_try_cast(gen2.actor, 77u) == ASX_OK, "gen2 accepts traffic");
+    run(r);
+    ASSERT(s1.casts == 0u && s2.casts == 1u && s2.sum == 77u,
+           "only generation 2 processed the new cast");
+
+    /* Pending notification from gen1 still delivers gen1's exact task id while gen2 is alive. */
+    ASSERT(asx_monitor_down(mon1, &d1) == ASX_OK, "obs1 receives gen1 pending DOWN");
+    ASSERT(asx_handle_same_entity(d1.monitored, gen1_tid) && d1.ref == mon1 &&
+               d1.reason.severity == ASX_OUTCOME_OK,
+           "obs1 DOWN matches generation 1 exactly");
+    ASSERT(asx_monitor_down(mon2, &d2) == ASX_E_PENDING,
+           "obs2 monitor on live gen2 has not fired yet");
+
+    /* Stop gen2 and verify obs2 receives gen2's distinct DOWN event. */
+    MUST_OK(asx_actor_stop(gen2.actor));
+    run(r);
+    ASSERT(asx_monitor_down(mon2, &d2) == ASX_OK, "obs2 receives gen2 DOWN");
+    ASSERT(asx_handle_same_entity(d2.monitored, gen2_tid) && d2.ref == mon2 &&
+               !asx_handle_same_entity(d2.monitored, d1.monitored),
+           "obs2 DOWN matches generation 2 distinctly");
+
+    /* Release monitors/links and verify zero leaked watches. */
+    asx_monitor_release(mon1);
+    asx_monitor_release(mon2);
+    asx_link_release(link1);
+    ASSERT(asx_monitor_count() == 0u, "zero leaked monitors");
+    ASSERT(asx_link_count() == 0u, "zero leaked links");
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -2210,6 +2413,8 @@ int main(void) {
 
     RUN(test_forged_and_reset_handles_are_rejected);
     RUN(test_reset_after_heavy_use_leaves_no_stale_state);
+    RUN(test_gh8_overflow_policies_cancel_blocked_sender_and_system_lane_order);
+    RUN(test_gh8_stop_recreate_named_actor_generation_and_stale_identities);
 
     printf("\n  %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

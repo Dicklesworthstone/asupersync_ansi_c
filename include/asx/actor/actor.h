@@ -147,10 +147,11 @@ typedef void (*asx_actor_terminate_fn)(void *state, asx_status reason, asx_actor
 typedef asx_budget (*asx_actor_budget_fn)(void *state);
 
 /* What asx_actor_try_cast does with a cast when the mailbox is full (Rust
- * CastOverflowPolicy, gen_server.rs:212). */
+ * CastOverflowPolicy, gen_server.rs:212, extended with DROP_NEW). */
 typedef enum {
-    ASX_ACTOR_OVERFLOW_REJECT = 0,     /* refuse it: ASX_E_CHANNEL_FULL */
-    ASX_ACTOR_OVERFLOW_DROP_OLDEST = 1 /* evict the oldest queued cast */
+    ASX_ACTOR_OVERFLOW_REJECT = 0,      /* refuse it: ASX_E_CHANNEL_FULL */
+    ASX_ACTOR_OVERFLOW_DROP_OLDEST = 1, /* evict the oldest queued cast */
+    ASX_ACTOR_OVERFLOW_DROP_NEW = 2     /* drop incoming cast cleanly without disturbing queue */
 } asx_actor_overflow_policy;
 
 /* Info messages (Rust GenServer::Info, handle_info, gen_server.rs:560): the
@@ -278,6 +279,9 @@ ASX_API ASX_MUST_USE asx_status asx_actor_try_cast(asx_actor_handle actor, uint6
 /* Casts evicted under ASX_ACTOR_OVERFLOW_DROP_OLDEST (Rust
  * GenServerHandle::evicted_count, :1649). 0 for a stale handle. */
 ASX_API uint64_t asx_actor_evicted_count(asx_actor_handle actor);
+
+/* Casts dropped under ASX_ACTOR_OVERFLOW_DROP_NEW. 0 for a stale handle. */
+ASX_API uint64_t asx_actor_dropped_count(asx_actor_handle actor);
 
 /* `h.info(&cx, msg)` (:1363), one poll, like asx_actor_cast: a cancelled Cx
  * gives ASX_E_CANCELLED (no trace), a stopping or stopped server
