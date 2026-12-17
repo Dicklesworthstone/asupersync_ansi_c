@@ -204,6 +204,14 @@ static asx_status parse_io_backend(const char *text, asx_io_backend *out_backend
     } else if (ascii_streq_ignore_case(text, "io_uring") ||
                ascii_streq_ignore_case(text, "io-uring")) {
         *out_backend = ASX_IO_BACKEND_IO_URING;
+    } else if (ascii_streq_ignore_case(text, "poll")) {
+        *out_backend = ASX_IO_BACKEND_POLL;
+    } else if (ascii_streq_ignore_case(text, "epoll")) {
+        *out_backend = ASX_IO_BACKEND_EPOLL;
+    } else if (ascii_streq_ignore_case(text, "kqueue")) {
+        *out_backend = ASX_IO_BACKEND_KQUEUE;
+    } else if (ascii_streq_ignore_case(text, "iocp")) {
+        *out_backend = ASX_IO_BACKEND_IOCP;
     } else {
         return ASX_E_INVALID_ARGUMENT;
     }
@@ -265,7 +273,11 @@ static int builder_leak_response_valid(asx_leak_response response) {
 static int builder_io_backend_known(asx_io_backend backend) {
     switch (backend) {
     case ASX_IO_BACKEND_GHOST:
-    case ASX_IO_BACKEND_IO_URING: return 1;
+    case ASX_IO_BACKEND_IO_URING:
+    case ASX_IO_BACKEND_POLL:
+    case ASX_IO_BACKEND_EPOLL:
+    case ASX_IO_BACKEND_KQUEUE:
+    case ASX_IO_BACKEND_IOCP: return 1;
     default: return 0;
     }
 }

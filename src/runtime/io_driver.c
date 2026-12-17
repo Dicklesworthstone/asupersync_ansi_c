@@ -103,20 +103,38 @@ static void io_wake(asx_io_reg *r) {
 /* ------------------------------------------------------------------ */
 
 asx_status asx_io_driver_init(void) {
+    asx_io_backend requested;
+    asx_io_backend hook_backend;
     asx_status st = asx_surface_gate(ASX_SURFACE_IO_DRIVER);
     if (st != ASX_OK) return st;
 
-    g_backend = asx_runtime_active_io_backend_selected();
-    if (g_backend == ASX_IO_BACKEND_IO_URING) return ASX_E_PERMISSION_DENIED;
+    requested = asx_runtime_active_io_backend_selected();
+    if (!asx_io_backend_available(requested)) return ASX_E_PERMISSION_DENIED;
 
     /* Re-initialization must start from a clean registration arena so
      * old tokens cannot survive across runtime/bootstrap boundaries. */
     asx_io_driver_reset();
 #if ASX_DETERMINISTIC
     g_live = 0;
+    hook_backend = ASX_IO_BACKEND_GHOST;
 #else
     g_live = asx_runtime_reactor_has_readiness();
+    hook_backend = asx_runtime_reactor_backend();
 #endif
+    /* Strict no-substitution check: when a specific live backend is requested,
+     * the installed reactor hooks must report live readiness AND identify the
+     * exact requested backend. Silently substituting poll(2) or ghost fails. */
+    if (requested != ASX_IO_BACKEND_GHOST) {
+        if (!g_live || hook_backend != requested) {
+            g_live = 0;
+            g_backend = ASX_IO_BACKEND_GHOST;
+            return ASX_E_CONFIG_MISMATCH;
+        }
+        g_backend = requested;
+    } else {
+        g_backend =
+            (g_live && hook_backend != ASX_IO_BACKEND_GHOST) ? hook_backend : ASX_IO_BACKEND_GHOST;
+    }
     g_initialized = 1;
     return ASX_OK;
 }

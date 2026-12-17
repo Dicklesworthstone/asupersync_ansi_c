@@ -905,6 +905,11 @@ void asx_runtime_reactor_notify(void) {
     g_hooks.reactor.notify_fn(g_hooks.reactor.ctx);
 }
 
+asx_io_backend asx_runtime_reactor_backend(void) {
+    if (!g_hooks_installed || g_hooks.reactor.backend_fn == NULL) return ASX_IO_BACKEND_GHOST;
+    return g_hooks.reactor.backend_fn(g_hooks.reactor.ctx);
+}
+
 asx_status asx_runtime_log_write(int level, const char *message) {
     if (!g_hooks_installed) return ASX_E_HOOK_MISSING;
     if (!g_hooks.log.write_fn) return ASX_OK; /* silent if no log hook */
@@ -948,7 +953,40 @@ const char *asx_io_backend_str(asx_io_backend backend) {
     switch (backend) {
     case ASX_IO_BACKEND_GHOST: return "ghost";
     case ASX_IO_BACKEND_IO_URING: return "io_uring";
+    case ASX_IO_BACKEND_POLL: return "poll";
+    case ASX_IO_BACKEND_EPOLL: return "epoll";
+    case ASX_IO_BACKEND_KQUEUE: return "kqueue";
+    case ASX_IO_BACKEND_IOCP: return "iocp";
     default: return "unknown";
+    }
+}
+
+int asx_io_backend_available(asx_io_backend backend) {
+    switch (backend) {
+    case ASX_IO_BACKEND_GHOST: return 1;
+    case ASX_IO_BACKEND_IO_URING: return ASX_HAS_IO_URING;
+    case ASX_IO_BACKEND_POLL:
+#if defined(ASX_PROFILE_POSIX) && !ASX_DETERMINISTIC
+        return 1;
+#else
+        return 0;
+#endif
+    case ASX_IO_BACKEND_EPOLL:
+#if defined(ASX_PROFILE_POSIX) && !ASX_DETERMINISTIC && defined(__linux__)
+        return 1;
+#else
+        return 0;
+#endif
+    case ASX_IO_BACKEND_KQUEUE:
+#if defined(ASX_PROFILE_POSIX) && !ASX_DETERMINISTIC &&                                            \
+    (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||  \
+     defined(__DragonFly__))
+        return 1;
+#else
+        return 0;
+#endif
+    case ASX_IO_BACKEND_IOCP: return 0;
+    default: return 0;
     }
 }
 
@@ -956,8 +994,15 @@ asx_status asx_runtime_config_set_io_backend(asx_runtime_config *cfg, asx_io_bac
     if (cfg == NULL) return ASX_E_INVALID_ARGUMENT;
 
     switch (backend) {
-    case ASX_IO_BACKEND_GHOST: cfg->io_backend = backend; return ASX_OK;
-    case ASX_IO_BACKEND_IO_URING: return ASX_E_PERMISSION_DENIED;
+    case ASX_IO_BACKEND_GHOST:
+    case ASX_IO_BACKEND_IO_URING:
+    case ASX_IO_BACKEND_POLL:
+    case ASX_IO_BACKEND_EPOLL:
+    case ASX_IO_BACKEND_KQUEUE:
+    case ASX_IO_BACKEND_IOCP:
+        if (!asx_io_backend_available(backend)) return ASX_E_PERMISSION_DENIED;
+        cfg->io_backend = backend;
+        return ASX_OK;
     default: return ASX_E_INVALID_ARGUMENT;
     }
 }
@@ -979,7 +1024,8 @@ static int hooks_members_equal(const asx_runtime_hooks *a, const asx_runtime_hoo
            a->reactor.register_fn == b->reactor.register_fn &&
            a->reactor.deregister_fn == b->reactor.deregister_fn &&
            a->reactor.poll_fn == b->reactor.poll_fn &&
-           a->reactor.notify_fn == b->reactor.notify_fn && a->blocking.ctx == b->blocking.ctx &&
+           a->reactor.notify_fn == b->reactor.notify_fn &&
+           a->reactor.backend_fn == b->reactor.backend_fn && a->blocking.ctx == b->blocking.ctx &&
            a->blocking.submit_fn == b->blocking.submit_fn &&
            a->blocking.shutdown_fn == b->blocking.shutdown_fn &&
            a->blocking.capacity_fn == b->blocking.capacity_fn && a->log.ctx == b->log.ctx &&

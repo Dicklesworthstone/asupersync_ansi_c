@@ -29,27 +29,66 @@
 #define ASX_POSIX_REACTOR_ERROR 0x04u
 
 #define ASX_POSIX_HAS_TIMED_REACTOR_WAIT 1u
-/* fd readiness registration: epoll on Linux, poll(2) on other POSIX. */
+/* fd readiness registration: epoll on Linux, kqueue on macOS/BSD, poll(2) elsewhere. */
 #define ASX_POSIX_HAS_REACTOR_FD_REGISTRATION 1u
+#if defined(__linux__)
+#define ASX_POSIX_HAS_EPOLL 1u
+#else
+#define ASX_POSIX_HAS_EPOLL 0u
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||   \
+    defined(__DragonFly__)
+#define ASX_POSIX_HAS_KQUEUE 1u
+#else
+#define ASX_POSIX_HAS_KQUEUE 0u
+#endif
+#define ASX_POSIX_HAS_POLL 1u
+
+typedef struct {
+    asx_io_backend requested_backend;
+    asx_io_backend actual_backend;
+    int kernel_fd; /* epoll/kqueue fd when active, -1 for poll/ghost */
+    uint64_t arm_calls;
+    uint64_t poll_calls;
+    uint64_t wait_calls;
+    uint64_t notify_calls;
+    uint64_t events_delivered;
+    uint32_t active_fds;
+} asx_posix_reactor_stats;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Install POSIX-native hooks into the provided hook table.
- *
- * Calls asx_runtime_hooks_init() for safe defaults, then overlays:
- *   - clock: clock_gettime(CLOCK_MONOTONIC) for wall time
- *   - entropy: getrandom(2) with /dev/urandom fallback
- *   - reactor: epoll (Linux) or poll(2) fallback
- *   - log: stderr fprintf sink
- *   - blocking: bounded pthread worker queue for live-mode blocking submit
+/* Install POSIX-native hooks into the provided hook table using the target's
+ * default native reactor backend (epoll on Linux, kqueue on macOS/BSD, poll
+ * otherwise, or poll when ASX_POSIX_REACTOR_FORCE_POLL is defined).
  *
  * Returns ASX_OK on success, ASX_E_INVALID_ARGUMENT if hooks is NULL. */
 ASX_API ASX_MUST_USE asx_status asx_posix_hooks_install_checked(asx_runtime_hooks *hooks,
                                                                 uint64_t application_fingerprint);
 #define asx_posix_hooks_install(hooks)                                                             \
     asx_posix_hooks_install_checked((hooks), ASX_CONFIG_FINGERPRINT)
+
+/* Install POSIX-native hooks requesting a specific named reactor backend
+ * without silent substitution. Returns ASX_OK when the named backend is
+ * available on this OS, ASX_E_PERMISSION_DENIED when known but unavailable
+ * on this target (e.g. kqueue on Linux, epoll on macOS, io_uring, iocp),
+ * or ASX_E_INVALID_ARGUMENT for NULL hooks or unknown enum values. */
+ASX_API ASX_MUST_USE asx_status asx_posix_hooks_install_backend_checked(
+    asx_runtime_hooks *hooks, asx_io_backend backend, uint64_t application_fingerprint);
+#define asx_posix_hooks_install_backend(hooks, backend)                                            \
+    asx_posix_hooks_install_backend_checked((hooks), (backend), ASX_CONFIG_FINGERPRINT)
+
+/* Return the default native reactor backend for this POSIX OS. */
+ASX_API asx_io_backend asx_posix_default_reactor_backend(void);
+
+/* Query the actual backend active in a POSIX reactor context. */
+ASX_API asx_io_backend asx_posix_reactor_active_backend(const void *reactor_ctx);
+
+/* Snapshot kernel fd and syscall counters for a POSIX reactor context. */
+ASX_API ASX_MUST_USE asx_status asx_posix_reactor_get_stats(const void *reactor_ctx,
+                                                            asx_posix_reactor_stats *out_stats);
 
 /* The platform's entropy source alone, as an entropy hook family: the same
  * OS source asx_posix_hooks_install installs (getrandom(2) with a

@@ -14,6 +14,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #if defined(ASX_PROFILE_POSIX) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700 /* POSIX.1-2008 + XSI: realpath, mkdtemp, setenv */
 #endif

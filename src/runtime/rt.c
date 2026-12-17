@@ -66,17 +66,17 @@ static int runtime_leak_response_valid(asx_leak_response response) {
 static int runtime_io_backend_known(asx_io_backend backend) {
     switch (backend) {
     case ASX_IO_BACKEND_GHOST:
-    case ASX_IO_BACKEND_IO_URING: return 1;
+    case ASX_IO_BACKEND_IO_URING:
+    case ASX_IO_BACKEND_POLL:
+    case ASX_IO_BACKEND_EPOLL:
+    case ASX_IO_BACKEND_KQUEUE:
+    case ASX_IO_BACKEND_IOCP: return 1;
     }
     return 0;
 }
 
 static int runtime_io_backend_supported(asx_io_backend backend) {
-    switch (backend) {
-    case ASX_IO_BACKEND_GHOST: return 1;
-    case ASX_IO_BACKEND_IO_URING: return ASX_HAS_IO_URING;
-    }
-    return 0;
+    return asx_io_backend_available(backend);
 }
 
 static int runtime_has_pending_obligations(const asx_kernel *k) {
@@ -497,8 +497,12 @@ asx_status asx_runtime_init_default_checked(asx_runtime *rt, uint64_t applicatio
 
 #if defined(ASX_PROFILE_POSIX) && !ASX_DETERMINISTIC
     /* Live POSIX builds default to the real platform: monotonic clock,
-     * OS entropy, epoll/poll readiness reactor, blocking pool. */
+     * OS entropy, epoll (Linux) / kqueue (macOS/BSD) / poll readiness
+     * reactor, blocking pool. */
     st = asx_posix_hooks_install_checked(&hooks, application_fingerprint);
+    if (st == ASX_OK && hooks.reactor.backend_fn != NULL) {
+        config.io_backend = hooks.reactor.backend_fn(hooks.reactor.ctx);
+    }
 #elif defined(ASX_PROFILE_WIN32) && !ASX_DETERMINISTIC
     /* Live WIN32 defaults take the platform's entropy (BCryptGenRandom),
      * so the WebSocket keys, session IDs and CSRF tokens drawn from the

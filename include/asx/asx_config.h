@@ -1162,10 +1162,26 @@ typedef void (*asx_reactor_deregister_fn)(void *ctx, int fd);
  * notifications (consuming their one-shot arming). */
 typedef asx_status (*asx_reactor_poll_fn)(void *ctx, uint32_t timeout_ms, asx_reactor_event *events,
                                           uint32_t max_events, uint32_t *out_count);
+/* Runtime IO backend selection.
+ * GHOST is the walking-skeleton hook-driven backend.
+ * POLL, EPOLL (Linux), and KQUEUE (macOS/BSD) are native POSIX live-mode
+ * readiness backends; IO_URING and IOCP are recognized for contract parity
+ * and fail closed wherever unavailable on the build target. */
+typedef enum {
+    ASX_IO_BACKEND_GHOST = 0,
+    ASX_IO_BACKEND_IO_URING = 1,
+    ASX_IO_BACKEND_POLL = 2,
+    ASX_IO_BACKEND_EPOLL = 3,
+    ASX_IO_BACKEND_KQUEUE = 4,
+    ASX_IO_BACKEND_IOCP = 5
+} asx_io_backend;
+
 /* Interrupt a wait_fn / poll_fn blocked on another thread (async-signal
  * and thread safe). A notify that races ahead of the wait must still make
  * that wait return promptly. */
 typedef void (*asx_reactor_notify_fn)(void *ctx);
+/* Identify the actual kernel/driver backend implemented by this hook table. */
+typedef asx_io_backend (*asx_reactor_backend_fn)(void *ctx);
 
 typedef void (*asx_log_sink_fn)(void *ctx, int level, const char *message);
 
@@ -1204,6 +1220,8 @@ typedef struct {
     /* Optional cross-thread wakeup (blocking-pool completions). Without
      * it a blocked scheduler notices them at its next idle timeout. */
     asx_reactor_notify_fn notify_fn;
+    /* Optional backend identity query for strict no-substitution checks. */
+    asx_reactor_backend_fn backend_fn;
 } asx_reactor_hooks;
 
 typedef void (*asx_blocking_job_fn)(void *job_ctx);
@@ -1285,11 +1303,6 @@ ASX_API ASX_MUST_USE size_t asx_static_arena_remaining(const asx_static_arena *a
 
 /* Wait policy (resource-plane only; does not affect semantics) */
 typedef enum { ASX_WAIT_BUSY_SPIN = 0, ASX_WAIT_YIELD = 1, ASX_WAIT_SLEEP = 2 } asx_wait_policy;
-
-/* Runtime IO backend selection.
- * GHOST is the walking-skeleton hook-driven backend.
- * IO_URING is recognized for contract parity but currently unsupported. */
-typedef enum { ASX_IO_BACKEND_GHOST = 0, ASX_IO_BACKEND_IO_URING = 1 } asx_io_backend;
 
 /* Obligation leak response policy */
 typedef enum {
@@ -1803,9 +1816,13 @@ ASX_API asx_status asx_runtime_config_init_checked(asx_runtime_config *cfg,
 /* Get a human-readable IO backend name. */
 ASX_API ASX_MUST_USE const char *asx_io_backend_str(asx_io_backend backend);
 
+/* Return nonzero if the named IO backend is compiled and supported on this
+ * target and build profile (never substitutes another backend). */
+ASX_API int asx_io_backend_available(asx_io_backend backend);
+
 /* Select the IO backend used for runtime bootstrap.
  * Returns ASX_OK for supported selections, ASX_E_PERMISSION_DENIED for known
- * but currently unsupported backends such as io_uring, and
+ * but currently unavailable backends on this target/profile, and
  * ASX_E_INVALID_ARGUMENT for NULL config or unknown enum values. */
 ASX_API ASX_MUST_USE asx_status asx_runtime_config_set_io_backend(asx_runtime_config *cfg,
                                                                   asx_io_backend backend);
@@ -1910,6 +1927,10 @@ ASX_API asx_status asx_runtime_reactor_poll(uint32_t timeout_ms, asx_reactor_eve
 /* Interrupt a reactor wait/poll blocked on another thread. Safe to call
  * from any thread; a no-op without a notify-capable reactor. */
 ASX_API void asx_runtime_reactor_notify(void);
+
+/* Query the backend reported by the installed reactor hook table, or
+ * ASX_IO_BACKEND_GHOST when no backend_fn is installed. */
+ASX_API asx_io_backend asx_runtime_reactor_backend(void);
 
 /* Write a log message at the given severity level.
  * Returns ASX_E_HOOK_MISSING if the runtime hook table is not installed.
@@ -2346,6 +2367,7 @@ static inline uint64_t asx_header_config_fingerprint(void) {
         offsetof(asx_reactor_hooks, deregister_fn),
         offsetof(asx_reactor_hooks, poll_fn),
         offsetof(asx_reactor_hooks, notify_fn),
+        offsetof(asx_reactor_hooks, backend_fn),
         sizeof(asx_blocking_hooks),
         offsetof(blocking_alignment, value),
         offsetof(asx_blocking_hooks, ctx),

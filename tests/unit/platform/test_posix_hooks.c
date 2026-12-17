@@ -19,8 +19,11 @@
 
 #include "../../test_runtime.h"
 #include <asx/platform/posix.h>
+#include <asx/runtime/io_driver.h>
+#include <asx/runtime/rt.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <unistd.h>
 
 static asx_status install_posix_hooks(asx_runtime_hooks *hooks) {
     if (hooks == NULL) return ASX_E_INVALID_ARGUMENT;
@@ -282,53 +285,213 @@ TEST(posix_runtime_security_draw_comes_from_os_source) {
     ASSERT_EQ(asx_runtime_random_secure_u64(test_runtime(), &next), ASX_E_HOOK_MISSING);
 }
 
-#if defined(__linux__)
-#include <unistd.h>
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
+    defined(__NetBSD__) || defined(__DragonFly__)
 
-TEST(posix_reactor_lifecycle_pipe) {
-    /* Reactor lifecycle: create pipe, register read-end through the POSIX helper,
-     * write to pipe, wait should report ready=1, then clean up. */
+static void verify_named_backend_lifecycle(asx_io_backend backend, int expect_kernel_fd) {
     asx_runtime_hooks hooks;
-    uint32_t ready_count = 0;
+    asx_posix_reactor_stats st_before;
+    asx_posix_reactor_stats st_after;
+    asx_reactor_event evs[4];
+    uint32_t ready_count = 0u;
+    uint32_t ev_count = 0u;
     int pipefd[2];
     char buf = 'X';
+    char rd = 0;
 
-    ASSERT_EQ(install_posix_hooks(&hooks), ASX_OK);
-
-    /* Trigger lazy init by calling wait once */
-    ASSERT_EQ(hooks.reactor.wait_fn(hooks.reactor.ctx, 0u, &ready_count), ASX_OK);
-
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, backend), ASX_OK);
     ASSERT_TRUE(hooks.reactor.ctx != NULL);
+    ASSERT_TRUE(hooks.reactor.backend_fn != NULL);
+    ASSERT_EQ(hooks.reactor.backend_fn(hooks.reactor.ctx), backend);
+    ASSERT_EQ(asx_posix_reactor_active_backend(hooks.reactor.ctx), backend);
+    ASSERT_EQ(asx_posix_reactor_get_stats(hooks.reactor.ctx, &st_before), ASX_OK);
+    ASSERT_EQ(st_before.requested_backend, backend);
+    ASSERT_EQ(st_before.actual_backend, backend);
+    if (expect_kernel_fd) {
+        ASSERT_TRUE(st_before.kernel_fd >= 0);
+    } else {
+        ASSERT_EQ(st_before.kernel_fd, -1);
+    }
 
-    /* Create pipe and register read-end */
     ASSERT_EQ(pipe(pipefd), 0);
-    ASSERT_EQ(asx_posix_reactor_register_fd(hooks.reactor.ctx, pipefd[0],
-                                            ASX_POSIX_REACTOR_READABLE),
+    ASSERT_EQ(hooks.reactor.register_fn(hooks.reactor.ctx, pipefd[0], ASX_POSIX_REACTOR_READABLE,
+                                        UINT64_C(0xA5A50001)),
               ASX_OK);
 
-    /* Write to pipe to make it readable */
+    /* Before write: zero ready, poll exercises backend cleanly. */
+    ASSERT_EQ(hooks.reactor.poll_fn(hooks.reactor.ctx, 0u, evs, 4u, &ev_count), ASX_OK);
+    ASSERT_EQ(ev_count, 0u);
+
+    /* Write triggers readiness; wait_fn does NOT consume one-shot arming. */
     ASSERT_EQ(write(pipefd[1], &buf, 1), 1);
-
-    /* Wait should now report 1 ready event */
-    ready_count = 0;
     ASSERT_EQ(hooks.reactor.wait_fn(hooks.reactor.ctx, 100u, &ready_count), ASX_OK);
-    ASSERT_EQ(ready_count, 1u);
+    ASSERT_TRUE(ready_count >= 1u);
 
-    /* Deregister and close */
-    asx_posix_reactor_deregister_fd(hooks.reactor.ctx, pipefd[0]);
+    /* poll_fn delivers exact token + READABLE and disarms one-shot. */
+    ASSERT_EQ(hooks.reactor.poll_fn(hooks.reactor.ctx, 100u, evs, 4u, &ev_count), ASX_OK);
+    ASSERT_EQ(ev_count, 1u);
+    ASSERT_EQ(evs[0].token, UINT64_C(0xA5A50001));
+    ASSERT_TRUE((evs[0].ready & ASX_POSIX_REACTOR_READABLE) != 0u);
+
+    /* One-shot check: second poll without re-arm delivers 0 even while unread. */
+    ASSERT_EQ(hooks.reactor.poll_fn(hooks.reactor.ctx, 0u, evs, 4u, &ev_count), ASX_OK);
+    ASSERT_EQ(ev_count, 0u);
+    ASSERT_EQ(read(pipefd[0], &rd, 1), 1);
+    ASSERT_EQ(rd, 'X');
+
+    /* Cross-thread wake pipe interrupt exercises notify_fn without bogus events. */
+    hooks.reactor.notify_fn(hooks.reactor.ctx);
+    ASSERT_EQ(hooks.reactor.poll_fn(hooks.reactor.ctx, 100u, evs, 4u, &ev_count), ASX_OK);
+    ASSERT_EQ(ev_count, 0u);
+
+    /* Re-arm and teardown with pending work -> zero active fds after reset. */
+    ASSERT_EQ(hooks.reactor.register_fn(hooks.reactor.ctx, pipefd[0], ASX_POSIX_REACTOR_READABLE,
+                                        UINT64_C(0xA5A50002)),
+              ASX_OK);
+    ASSERT_EQ(asx_posix_reactor_get_stats(hooks.reactor.ctx, &st_after), ASX_OK);
+    ASSERT_EQ(st_after.actual_backend, backend);
+    ASSERT_TRUE(st_after.arm_calls >= 2u);
+    ASSERT_TRUE(st_after.poll_calls >= 4u);
+    ASSERT_TRUE(st_after.wait_calls >= 1u);
+    ASSERT_TRUE(st_after.notify_calls >= 1u);
+    ASSERT_EQ(st_after.events_delivered, 1u);
+    ASSERT_EQ(st_after.active_fds, 1u);
+
+    /* Deregister + reset cleans pending work cleanly. */
+    asx_posix_reactor_reset(hooks.reactor.ctx);
+    ASSERT_EQ(asx_posix_reactor_get_stats(hooks.reactor.ctx, &st_after), ASX_OK);
+    ASSERT_EQ(st_after.active_fds, 0u);
+    ASSERT_EQ(st_after.kernel_fd, -1);
     close(pipefd[0]);
     close(pipefd[1]);
-
-    /* After deregister, wait should return 0 ready */
-    ready_count = 99u;
-    ASSERT_EQ(hooks.reactor.wait_fn(hooks.reactor.ctx, 0u, &ready_count), ASX_OK);
-    ASSERT_EQ(ready_count, 0u);
-    asx_posix_reactor_reset(hooks.reactor.ctx);
-    ASSERT_EQ(hooks.reactor.wait_fn(hooks.reactor.ctx, 0u, &ready_count), ASX_OK);
-    asx_posix_reactor_reset(hooks.reactor.ctx);
-
-    fprintf(stderr, "    reactor lifecycle: pipe register/write/wait/deregister OK\n");
 }
+
+TEST(posix_reactor_lifecycle_pipe) {
+    asx_io_backend native_backend = asx_posix_default_reactor_backend();
+    int expect_kfd =
+        (native_backend == ASX_IO_BACKEND_EPOLL || native_backend == ASX_IO_BACKEND_KQUEUE) ? 1 : 0;
+    verify_named_backend_lifecycle(native_backend, expect_kfd);
+    verify_named_backend_lifecycle(ASX_IO_BACKEND_POLL, 0);
+}
+
+TEST(posix_named_backend_capability_and_refusal_contract) {
+    asx_runtime_hooks hooks;
+
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_GHOST), "ghost");
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_IO_URING), "io_uring");
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_POLL), "poll");
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_EPOLL), "epoll");
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_KQUEUE), "kqueue");
+    ASSERT_STR_EQ(asx_io_backend_str(ASX_IO_BACKEND_IOCP), "iocp");
+
+    /* Unavailable backends ALWAYS fail closed without silent substitution. */
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_IO_URING),
+              ASX_E_PERMISSION_DENIED);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_IOCP),
+              ASX_E_PERMISSION_DENIED);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, (asx_io_backend)99), ASX_E_INVALID_ARGUMENT);
+#if defined(__linux__)
+    ASSERT_EQ(asx_posix_default_reactor_backend(), ASX_IO_BACKEND_EPOLL);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_KQUEUE),
+              ASX_E_PERMISSION_DENIED);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_EPOLL), ASX_OK);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(__DragonFly__)
+    ASSERT_EQ(asx_posix_default_reactor_backend(), ASX_IO_BACKEND_KQUEUE);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_EPOLL),
+              ASX_E_PERMISSION_DENIED);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_KQUEUE), ASX_OK);
+#endif
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_POLL), ASX_OK);
+    asx_posix_reactor_reset(hooks.reactor.ctx);
+}
+
+#if !ASX_DETERMINISTIC
+typedef struct {
+    asx_io_token tok;
+    int started;
+    int cancelled;
+} gh9_cancel_wait_ctx;
+
+static asx_status gh9_cancel_wait_poll(void *ud, asx_task_id self) {
+    gh9_cancel_wait_ctx *c = (gh9_cancel_wait_ctx *)ud;
+    asx_checkpoint_result cr;
+    if (asx_checkpoint(self, &cr) == ASX_OK && cr.cancelled) {
+        c->cancelled = 1;
+        asx_io_deregister(&c->tok);
+        return ASX_E_CANCELLED;
+    }
+    c->started = 1;
+    return asx_io_wait(&c->tok, ASX_IO_READABLE);
+}
+
+TEST(posix_backend_negative_control_and_cancel_while_waiting) {
+    asx_io_backend native_backend = asx_posix_default_reactor_backend();
+    asx_runtime rt;
+    asx_runtime_config cfg;
+    asx_runtime_hooks hooks;
+    asx_io_backend observed = ASX_IO_BACKEND_GHOST;
+    asx_region_id reg = ASX_INVALID_ID;
+    asx_task_id tid = ASX_INVALID_ID;
+    gh9_cancel_wait_ctx cctx;
+    asx_budget b;
+    int pipefd[2];
+
+    asx_runtime_shutdown(test_runtime());
+
+    /* Negative control: requesting native kernel backend (epoll/kqueue) while
+     * supplying substituted poll(2) hooks MUST fail closed (ASX_E_CONFIG_MISMATCH). */
+    if (native_backend != ASX_IO_BACKEND_POLL) {
+        ASSERT_EQ(asx_runtime_config_init(&cfg), ASX_OK);
+        ASSERT_EQ(asx_runtime_config_set_io_backend(&cfg, native_backend), ASX_OK);
+        ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, ASX_IO_BACKEND_POLL), ASX_OK);
+        ASSERT_EQ(asx_runtime_init(&rt, &cfg, &hooks), ASX_E_CONFIG_MISMATCH);
+        asx_posix_reactor_reset(hooks.reactor.ctx);
+    }
+
+    /* Positive control: matching native hooks + requested backend initializes cleanly,
+     * cancels a task parked waiting on an armed fd, and tears down with pending work. */
+    ASSERT_EQ(asx_runtime_config_init(&cfg), ASX_OK);
+    ASSERT_EQ(asx_runtime_config_set_io_backend(&cfg, native_backend), ASX_OK);
+    ASSERT_EQ(asx_posix_hooks_install_backend(&hooks, native_backend), ASX_OK);
+    ASSERT_EQ(asx_runtime_init(&rt, &cfg, &hooks), ASX_OK);
+    ASSERT_EQ(asx_io_driver_get_backend(&observed), ASX_OK);
+    ASSERT_EQ(observed, native_backend);
+
+    ASSERT_EQ(pipe(pipefd), 0);
+    memset(&cctx, 0, sizeof(cctx));
+    ASSERT_EQ(asx_region_open(&rt, &reg), ASX_OK);
+    ASSERT_EQ(asx_io_register_fd(pipefd[0], &cctx.tok), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(reg, gh9_cancel_wait_poll, &cctx, &tid), ASX_OK);
+
+    /* One poll arms the fd and parks the task; then cancel while waiting. */
+    b = asx_budget_from_polls(1u);
+    {
+        asx_status run_st = asx_scheduler_run(reg, &b);
+        (void)run_st;
+    }
+    ASSERT_EQ(cctx.started, 1);
+    ASSERT_EQ(asx_io_armed_count(), 1u);
+
+    ASSERT_EQ(asx_task_cancel(tid, ASX_CANCEL_USER), ASX_OK);
+    b = asx_budget_from_polls(64u);
+    {
+        asx_status run_st = asx_scheduler_run(reg, &b);
+        (void)run_st;
+    }
+    ASSERT_EQ(cctx.cancelled, 1);
+    ASSERT_EQ(asx_io_active_count(), 0u);
+
+    /* Register another fd and leave it pending across runtime shutdown: clean teardown. */
+    ASSERT_EQ(asx_io_register_fd(pipefd[0], &cctx.tok), ASX_OK);
+    ASSERT_EQ(asx_io_active_count(), 1u);
+    asx_runtime_shutdown(&rt);
+    ASSERT_EQ(asx_io_active_count(), 0u);
+    asx_posix_reactor_reset(hooks.reactor.ctx);
+    close(pipefd[0]);
+    close(pipefd[1]);
+}
+#endif
 
 TEST(posix_reactor_registration_fails_closed_for_bad_inputs) {
     asx_runtime_hooks hooks;
@@ -340,9 +503,10 @@ TEST(posix_reactor_registration_fails_closed_for_bad_inputs) {
               ASX_E_INVALID_ARGUMENT);
     ASSERT_EQ(asx_posix_reactor_register_fd(hooks.reactor.ctx, 0, 0u), ASX_E_INVALID_ARGUMENT);
     ASSERT_EQ(asx_posix_reactor_register_fd(hooks.reactor.ctx, 0, 0x80u), ASX_E_INVALID_ARGUMENT);
+    asx_posix_reactor_reset(hooks.reactor.ctx);
 }
 
-#endif /* __linux__ */
+#endif /* POSIX reactor OSes */
 
 #else
 
@@ -369,8 +533,13 @@ int main(void) {
     RUN_TEST(posix_entropy_distribution_uniqueness);
     RUN_TEST(posix_install_provides_fallible_entropy);
     RUN_TEST(posix_runtime_security_draw_comes_from_os_source);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
+    defined(__NetBSD__) || defined(__DragonFly__)
     RUN_TEST(posix_reactor_lifecycle_pipe);
+    RUN_TEST(posix_named_backend_capability_and_refusal_contract);
+#if !ASX_DETERMINISTIC
+    RUN_TEST(posix_backend_negative_control_and_cancel_while_waiting);
+#endif
     RUN_TEST(posix_reactor_registration_fails_closed_for_bad_inputs);
 #endif
 #else
