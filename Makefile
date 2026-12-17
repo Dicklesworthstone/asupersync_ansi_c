@@ -326,6 +326,7 @@ PLAN_SRC := \
 	src/plan/plan.c
 
 CX_SRC := \
+	src/cx/capacity_ticket.c \
 	src/cx/cx.c \
 	src/cx/scope.c
 

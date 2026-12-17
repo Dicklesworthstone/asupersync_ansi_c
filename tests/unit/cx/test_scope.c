@@ -6,6 +6,7 @@
 
 #include "../../test_harness.h"
 #include "../../test_runtime.h"
+#include <asx/cx/capacity_ticket.h>
 #include <asx/cx/scope.h>
 #include <asx/runtime/rt.h>
 #include <asx/runtime/trace.h>
@@ -845,6 +846,508 @@ TEST(scope_finish_finalizer_reentry_keeps_first_body_and_cancel_reason) {
 }
 
 /* ------------------------------------------------------------------ */
+/* GH #7: child scope construction, caller-owned result slot, separate */
+/* body/cleanup outcomes, capacity tickets, and constrained profiles   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t magic;
+    uint32_t seq;
+} gh7_typed_value;
+
+static uint32_t g_gh7_drops = 0u;
+
+static void gh7_drop_typed_value(void *storage) {
+    gh7_typed_value *v = (gh7_typed_value *)storage;
+    if (v != NULL) {
+        v->magic = 0u;
+        v->seq = 0u;
+    }
+    g_gh7_drops++;
+}
+
+typedef struct {
+    int mode; /* 0=ok+retry, 1=body_err, 2=body_cancel, 3=cleanup_err, 4=poison_cleanup */
+    gh7_typed_value value;
+    uint32_t calls;
+    asx_task_handle spawned_handle;
+    int child_ran_polls;
+} gh7_body_ctx;
+
+static asx_status gh7_child_two_polls_ok(void *ud, asx_task_id self) {
+    gh7_body_ctx *ctx = (gh7_body_ctx *)ud;
+    (void)self;
+    ctx->child_ran_polls++;
+    return ctx->child_ran_polls < 2 ? ASX_E_PENDING : ASX_OK;
+}
+
+static asx_status gh7_child_fail_err(void *ud, asx_task_id self) {
+    gh7_body_ctx *ctx = (gh7_body_ctx *)ud;
+    (void)self;
+    ctx->child_ran_polls++;
+    return ASX_E_INVALID_STATE;
+}
+
+static asx_status gh7_child_park_until_cancel(void *ud, asx_task_id self) {
+    gh7_body_ctx *ctx = (gh7_body_ctx *)ud;
+    asx_checkpoint_result cr;
+    ctx->child_ran_polls++;
+    if (asx_checkpoint(self, &cr) == ASX_OK && cr.cancelled) return ASX_E_CANCELLED;
+    if (asx_task_park(self) != ASX_OK) return ASX_E_INVALID_STATE;
+    return ASX_E_PENDING;
+}
+
+static asx_status gh7_async_fin_noop(void *ud, asx_task_id self) {
+    (void)ud;
+    (void)self;
+    return ASX_OK;
+}
+
+static asx_status gh7_scope_body(asx_scope *child_scope, asx_scope_result_slot *slot, void *ud,
+                                 asx_outcome *out_body) {
+    gh7_body_ctx *ctx = (gh7_body_ctx *)ud;
+    asx_status st;
+    ctx->calls++;
+
+    if (ctx->mode == 0) {
+        st = asx_scope_spawn(child_scope, gh7_child_two_polls_ok, ctx, &ctx->spawned_handle);
+        if (st != ASX_OK) return st;
+        st = asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value));
+        if (st != ASX_OK) return st;
+        /* Second write into the same slot must be refused. */
+        if (asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value)) !=
+            ASX_E_INVALID_STATE) {
+            return ASX_E_INVALID_STATE;
+        }
+        *out_body = asx_outcome_make(ASX_OUTCOME_OK);
+        return ASX_OK;
+    }
+    if (ctx->mode == 1) {
+        /* Write partial value then fail: child_scope_run must drop it. */
+        MUST_OK(asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value)));
+        MUST_OK(
+            asx_scope_spawn(child_scope, gh7_child_park_until_cancel, ctx, &ctx->spawned_handle));
+        *out_body = asx_outcome_make(ASX_OUTCOME_ERR);
+        return ASX_E_INVALID_STATE;
+    }
+    if (ctx->mode == 2) {
+        asx_cancel_reason r =
+            asx_cancel_reason_default(test_runtime(), ASX_CANCEL_TIMEOUT, "gh7 body cancel");
+        MUST_OK(asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value)));
+        MUST_OK(
+            asx_scope_spawn(child_scope, gh7_child_park_until_cancel, ctx, &ctx->spawned_handle));
+        *out_body = asx_outcome_cancelled(&r);
+        return ASX_E_CANCELLED;
+    }
+    if (ctx->mode == 3) {
+        /* Body succeeds and writes result, but a deferred cleanup finalizer fails with ERR. */
+        st = asx_region_defer_async(asx_scope_region(child_scope), gh7_child_fail_err, ctx);
+        if (st != ASX_OK) return st;
+        st = asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value));
+        if (st != ASX_OK) return st;
+        *out_body = asx_outcome_make(ASX_OUTCOME_OK);
+        return ASX_OK;
+    }
+    /* mode == 4: body succeeds and registers a finalizer, then child region is poisoned. */
+    st = asx_scope_result_slot_write(slot, &ctx->value, (uint32_t)sizeof(ctx->value));
+    if (st != ASX_OK) return st;
+    st = asx_region_defer_async(asx_scope_region(child_scope), gh7_async_fin_noop, NULL);
+    if (st != ASX_OK) return st;
+    st = asx_region_poison(asx_scope_region(child_scope));
+    if (st != ASX_OK) return st;
+    *out_body = asx_outcome_make(ASX_OUTCOME_OK);
+    return ASX_OK;
+}
+
+TEST(gh7_child_scope_success_error_cancel_cleanup_failure_and_retry) {
+    asx_scope parent;
+    asx_child_scope_options opts;
+    asx_child_scope child;
+    asx_scope_result_slot slot;
+    gh7_typed_value storage;
+    gh7_typed_value taken;
+    uint32_t taken_len = 0u;
+    gh7_body_ctx ctx;
+    asx_outcome body_out;
+    asx_outcome cleanup_out;
+    asx_outcome combined_out;
+    asx_finalization_report fin_rep;
+
+    /* 1. Success + close retry: body runs ONCE even when close exhausts budget first. */
+    setup();
+    g_gh7_drops = 0u;
+    memset(&storage, 0, sizeof(storage));
+    memset(&taken, 0, sizeof(taken));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mode = 0;
+    ctx.value.magic = 0x1122334455667788ULL;
+    ctx.value.seq = 42u;
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+    asx_child_scope_options_init(&opts);
+    opts.has_budget = 1;
+    opts.budget = asx_budget_from_polls(1u); /* tight so first close hits budget exhaustion */
+    ASSERT_EQ(asx_scope_result_slot_init(&slot, &storage, (uint32_t)sizeof(storage),
+                                         gh7_drop_typed_value),
+              ASX_OK);
+    ASSERT_EQ(asx_scope_open_child(&parent, &opts, &slot, &child), ASX_OK);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_E_POLL_BUDGET_EXHAUSTED);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSING);
+    ASSERT_EQ(child.body_runs, 1u);
+    ASSERT_EQ(ctx.calls, 1u);
+    /* Result must NOT be takeable before the child region closes. */
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_E_POLL_BUDGET_EXHAUSTED);
+    /* Replenish budget and retry close: body must NOT run a second time. */
+    child.child_scope.budget = asx_budget_from_polls(16u);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_OK);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSED);
+    ASSERT_EQ(child.body_runs, 1u);
+    ASSERT_EQ(ctx.calls, 1u);
+    ASSERT_EQ(asx_child_scope_body_outcome(&child, &body_out), ASX_OK);
+    ASSERT_EQ(body_out.severity, ASX_OUTCOME_OK);
+    ASSERT_EQ(asx_child_scope_cleanup_outcome(&child, &cleanup_out), ASX_OK);
+    ASSERT_EQ(cleanup_out.severity, ASX_OUTCOME_OK);
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_OK);
+    ASSERT_EQ(taken_len, (uint32_t)sizeof(taken));
+    ASSERT_EQ(taken.magic, 0x1122334455667788ULL);
+    ASSERT_EQ(taken.seq, 42u);
+    /* Double-take fails and dispose does NOT drop transferred value. */
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_E_INVALID_STATE);
+    asx_child_scope_dispose(&child);
+    ASSERT_EQ(g_gh7_drops, 0u);
+    teardown();
+
+    /* 2. Body error: partial value dropped once, children fail-fast cancelled, take refused. */
+    setup();
+    g_gh7_drops = 0u;
+    memset(&storage, 0, sizeof(storage));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mode = 1;
+    ctx.value.magic = 0xDEADBEEF00000001ULL;
+    ctx.value.seq = 7u;
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+    ASSERT_EQ(asx_scope_result_slot_init(&slot, &storage, (uint32_t)sizeof(storage),
+                                         gh7_drop_typed_value),
+              ASX_OK);
+    ASSERT_EQ(asx_scope_open_child(&parent, NULL, &slot, &child), ASX_OK);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_OK);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSED);
+    ASSERT_EQ(child.body_runs, 1u);
+    ASSERT_EQ(g_gh7_drops, 1u);
+    ASSERT_EQ(child.body_status, ASX_E_INVALID_STATE);
+    ASSERT_EQ(asx_child_scope_body_outcome(&child, &body_out), ASX_OK);
+    ASSERT_EQ(body_out.severity, ASX_OUTCOME_ERR);
+    ASSERT_EQ(asx_child_scope_cleanup_outcome(&child, &cleanup_out), ASX_OK);
+    ASSERT_EQ(cleanup_out.severity, ASX_OUTCOME_CANCELLED);
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_E_INVALID_STATE);
+    asx_child_scope_dispose(&child);
+    ASSERT_EQ(g_gh7_drops, 1u); /* idempotent drop */
+    teardown();
+
+    /* 3. Body cancellation: partial value dropped once, explicit reason preserved. */
+    setup();
+    g_gh7_drops = 0u;
+    memset(&storage, 0, sizeof(storage));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mode = 2;
+    ctx.value.magic = 0xDEADBEEF00000002ULL;
+    ctx.value.seq = 8u;
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+    ASSERT_EQ(asx_scope_result_slot_init(&slot, &storage, (uint32_t)sizeof(storage),
+                                         gh7_drop_typed_value),
+              ASX_OK);
+    ASSERT_EQ(asx_scope_open_child(&parent, NULL, &slot, &child), ASX_OK);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_OK);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSED);
+    ASSERT_EQ(g_gh7_drops, 1u);
+    ASSERT_EQ(asx_child_scope_body_outcome(&child, &body_out), ASX_OK);
+    ASSERT_EQ(body_out.severity, ASX_OUTCOME_CANCELLED);
+    ASSERT_EQ(body_out.cancel_reason.kind, ASX_CANCEL_TIMEOUT);
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_E_INVALID_STATE);
+    teardown();
+
+    /* 4a. Cleanup/child failure after body OK (closed): body result remains accessible
+     * while cleanup_outcome separately reports ERR and combined_outcome joins them. */
+    setup();
+    g_gh7_drops = 0u;
+    memset(&storage, 0, sizeof(storage));
+    memset(&taken, 0, sizeof(taken));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mode = 3;
+    ctx.value.magic = 0xCAFEBABE00000077ULL;
+    ctx.value.seq = 77u;
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+    ASSERT_EQ(asx_scope_result_slot_init(&slot, &storage, (uint32_t)sizeof(storage),
+                                         gh7_drop_typed_value),
+              ASX_OK);
+    ASSERT_EQ(asx_scope_open_child(&parent, NULL, &slot, &child), ASX_OK);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_OK);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSED);
+    ASSERT_EQ(asx_child_scope_body_outcome(&child, &body_out), ASX_OK);
+    ASSERT_EQ(body_out.severity, ASX_OUTCOME_OK);
+    ASSERT_EQ(asx_child_scope_cleanup_outcome(&child, &cleanup_out), ASX_OK);
+    ASSERT_EQ(cleanup_out.severity, ASX_OUTCOME_ERR);
+    ASSERT_EQ(asx_child_scope_combined_outcome(&child, &combined_out), ASX_OK);
+    ASSERT_EQ(combined_out.severity, ASX_OUTCOME_ERR);
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_OK);
+    ASSERT_EQ(taken.magic, 0xCAFEBABE00000077ULL);
+    ASSERT_EQ(taken.seq, 77u);
+    ASSERT_EQ(g_gh7_drops, 0u);
+    teardown();
+
+    /* 4b. Fatal non-closing cleanup failure (poisoned child region with pending finalizer):
+     * close refuses with ASX_E_REGION_POISONED, take_result refuses, dispose drops once. */
+    setup();
+    g_gh7_drops = 0u;
+    memset(&storage, 0, sizeof(storage));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mode = 4;
+    ctx.value.magic = 0xFEEDFACE00000088ULL;
+    ctx.value.seq = 88u;
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+    ASSERT_EQ(asx_scope_result_slot_init(&slot, &storage, (uint32_t)sizeof(storage),
+                                         gh7_drop_typed_value),
+              ASX_OK);
+    ASSERT_EQ(asx_scope_open_child(&parent, NULL, &slot, &child), ASX_OK);
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_E_REGION_POISONED);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_CLOSING);
+    ASSERT_EQ(asx_child_scope_finalization_report(&child, &fin_rep), ASX_OK);
+    ASSERT_EQ(fin_rep.disposition, ASX_FINALIZE_POISONED);
+    ASSERT_EQ(asx_child_scope_take_result(&child, &taken, (uint32_t)sizeof(taken), &taken_len),
+              ASX_E_REGION_POISONED);
+    /* Retry never re-runs body and still fails closed with ASX_E_REGION_POISONED. */
+    ASSERT_EQ(asx_child_scope_run(&child, gh7_scope_body, &ctx), ASX_E_REGION_POISONED);
+    ASSERT_EQ(child.body_runs, 1u);
+    ASSERT_EQ(ctx.calls, 1u);
+    asx_child_scope_dispose(&child);
+    ASSERT_EQ(g_gh7_drops, 1u);
+    teardown();
+}
+
+TEST(gh7_capacity_ticket_sibling_contention_cancel_retry_and_conservation) {
+    asx_capability_budget parent_env;
+    asx_capability_budget avail;
+    asx_capability_budget req_cap;
+    asx_capability_requirements reqs;
+    asx_capacity_pool pool;
+    asx_capacity_ticket_request req;
+    asx_capacity_ticket t_a;
+    asx_capacity_ticket t_b;
+    asx_capacity_ticket t_b1;
+    asx_capacity_ticket t_c;
+    asx_capacity_ticket t_bad;
+    asx_capacity_ticket_refusal refusal;
+    asx_capacity_ticket_receipt receipt;
+    asx_task_id task_a;
+    asx_task_id task_b;
+    asx_cx cx_a;
+    asx_cx cx_b;
+    asx_cx cx_narrow;
+    asx_cancel_reason cancel_r;
+
+    setup();
+    parent_env = asx_capability_budget_unspecified();
+    parent_env = asx_capability_budget_with_memory_bytes(parent_env, 100u);
+    parent_env = asx_capability_budget_with_cpu_units(parent_env, 10u);
+    ASSERT_EQ(asx_cx_apply_child_capability_budget(&g_cx, &parent_env, NULL, NULL, NULL), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(g_rid, poll_always_pending, NULL, &task_a), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(g_rid, poll_always_pending, NULL, &task_b), ASX_OK);
+    ASSERT_EQ(asx_cx_narrow(&g_cx, &cx_a, ASX_CAP_ALL), ASX_OK);
+    cx_a.task_id = task_a;
+    ASSERT_EQ(asx_cx_narrow(&g_cx, &cx_b, ASX_CAP_ALL), ASX_OK);
+    cx_b.task_id = task_b;
+
+    ASSERT_EQ(asx_capacity_pool_init_from_cx(&pool, &g_cx, &parent_env, NULL, 0u, NULL), ASX_OK);
+    ASSERT_EQ(asx_capacity_pool_is_conserved(&pool), 1);
+
+    memset(&reqs, 0, sizeof(reqs));
+    reqs.memory_bytes = 1u;
+    reqs.cpu_units = 1u;
+
+    /* Sibling A reserves 60 mem / 6 cpu -> available becomes 40 mem / 4 cpu. */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 60u), 6u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_CORE_RUNTIME,
+                                     "sibling A");
+    ASSERT_EQ(asx_capacity_pool_reserve(&pool, &cx_a, &req, &t_a, &refusal), ASX_OK);
+    ASSERT_EQ(asx_capacity_pool_is_conserved(&pool), 1);
+    ASSERT_EQ(asx_capacity_pool_available(&pool, &avail), ASX_OK);
+    ASSERT_EQ(avail.memory_bytes, 40u);
+    ASSERT_EQ(avail.cpu_units, 4u);
+
+    /* Sibling B contends for 50 mem / 5 cpu -> deterministic refusal, zero mutation. */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 50u), 5u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_CORE_RUNTIME,
+                                     "sibling B");
+    ASSERT_EQ(asx_capacity_pool_reserve(&pool, &cx_b, &req, &t_b, &refusal),
+              ASX_E_CAPABILITY_BUDGET_REFUSED);
+    ASSERT_EQ(refusal.budget_refusal.kind, ASX_CAPABILITY_EXHAUSTED);
+    ASSERT_EQ(refusal.budget_refusal.dimension, ASX_CAPABILITY_MEMORY_BYTES);
+    ASSERT_EQ(asx_capacity_pool_available(&pool, &avail), ASX_OK);
+    ASSERT_EQ(avail.memory_bytes, 40u);
+    ASSERT_EQ(avail.cpu_units, 4u);
+
+    /* Narrowed Cx cannot widen authority even when pool has enough available units. */
+    ASSERT_EQ(asx_cx_narrow(&cx_b, &cx_narrow, ASX_CAP_ALL), ASX_OK);
+    req_cap = asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 30u);
+    ASSERT_EQ(asx_cx_apply_child_capability_budget(&cx_narrow, &req_cap, NULL, NULL, NULL), ASX_OK);
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 35u), 2u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_CORE_RUNTIME,
+                                     "widen attempt");
+    ASSERT_EQ(asx_capacity_pool_reserve(&pool, &cx_narrow, &req, &t_bad, &refusal),
+              ASX_E_PERMISSION_DENIED);
+    ASSERT_EQ(refusal.budget_refusal.dimension, ASX_CAPABILITY_MEMORY_BYTES);
+
+    /* Cancel holder A: commit fails closed with ASX_E_CANCELLED; revoke returns units. */
+    ASSERT_EQ(asx_task_cancel(task_a, ASX_CANCEL_USER), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_commit(&pool, &cx_a, &t_a, &receipt), ASX_E_CANCELLED);
+    cancel_r = asx_cancel_reason_default(test_runtime(), ASX_CANCEL_USER, "holder A cancelled");
+    ASSERT_EQ(asx_capacity_ticket_revoke(&pool, &t_a, &cancel_r, &receipt), ASX_OK);
+    ASSERT_EQ(receipt.status, ASX_CAPACITY_TICKET_REVOKED);
+    ASSERT_EQ(receipt.obligation_leak_free, 1);
+    ASSERT_EQ(receipt.has_cancel_reason, 1);
+    ASSERT_EQ(receipt.cancel_reason.kind, ASX_CANCEL_USER);
+    /* Retrying commit or release on revoked ticket fails without double return. */
+    ASSERT_EQ(asx_capacity_ticket_commit(&pool, &cx_a, &t_a, &receipt),
+              ASX_E_OBLIGATION_ALREADY_RESOLVED);
+    ASSERT_EQ(asx_capacity_ticket_release(&pool, &t_a, &receipt),
+              ASX_E_OBLIGATION_ALREADY_RESOLVED);
+    ASSERT_EQ(asx_capacity_pool_is_conserved(&pool), 1);
+    ASSERT_EQ(asx_capacity_pool_available(&pool, &avail), ASX_OK);
+    ASSERT_EQ(avail.memory_bytes, 100u);
+    ASSERT_EQ(avail.cpu_units, 10u);
+
+    /* Sibling B retries reserve(50, 5) -> succeeds; split & lend conserve units and
+     * mint distinct deterministic sibling nonces (refused over-split leaves seq intact). */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 50u), 5u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_AGENT_SWARM_ADMISSION,
+                                     "sibling B retry");
+    ASSERT_EQ(asx_capacity_pool_reserve(&pool, &cx_b, &req, &t_b, &refusal), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_commit(&pool, &cx_b, &t_b, &receipt), ASX_OK);
+    ASSERT_EQ(receipt.status, ASX_CAPACITY_TICKET_COMMITTED);
+
+    /* Refused over-split changes nothing (including next_child_seq). */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 51u), 1u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_PROOF_ARTIFACT,
+                                     "over-split");
+    ASSERT_EQ(asx_capacity_ticket_split(&pool, &t_b, &req, &t_bad, &refusal),
+              ASX_E_CAPABILITY_BUDGET_REFUSED);
+    ASSERT_EQ(t_b.next_child_seq, 0u);
+    ASSERT_EQ(t_b.granted.memory_bytes, 50u);
+
+    /* Split (20, 2) and lend (10, 1): B retains (20, 2); total == (50, 5). */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 20u), 2u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_PROOF_ARTIFACT,
+                                     "split B1");
+    ASSERT_EQ(asx_capacity_ticket_split(&pool, &t_b, &req, &t_b1, &refusal), ASX_OK);
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 10u), 1u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_OPERATOR_DIAGNOSTICS,
+                                     "lend C");
+    ASSERT_EQ(asx_capacity_ticket_lend(&pool, &t_b, g_rid, task_a, &req, &t_c, &refusal), ASX_OK);
+    ASSERT_EQ(t_b.granted.memory_bytes, 20u);
+    ASSERT_EQ(t_b.granted.cpu_units, 2u);
+    ASSERT_EQ(t_b1.id.lineage, 1u);
+    ASSERT_EQ(t_c.id.lineage, 1u);
+    ASSERT_TRUE(!asx_capacity_ticket_id_eq(&t_b1.id, &t_c.id));
+    ASSERT_TRUE(t_b1.id.nonce != t_c.id.nonce);
+    ASSERT_EQ(pool.live_tickets, 3u);
+    ASSERT_EQ(asx_capacity_pool_is_conserved(&pool), 1);
+
+    /* Release all three tickets: pool restores 100% of envelope; double release refused. */
+    ASSERT_EQ(asx_capacity_ticket_release(&pool, &t_b1, &receipt), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_release(&pool, &t_c, &receipt), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_release(&pool, &t_b, &receipt), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_release(&pool, &t_b, &receipt),
+              ASX_E_OBLIGATION_ALREADY_RESOLVED);
+    ASSERT_EQ(pool.live_tickets, 0u);
+    ASSERT_EQ(asx_capacity_pool_is_conserved(&pool), 1);
+    ASSERT_EQ(asx_capacity_pool_available(&pool, &avail), ASX_OK);
+    ASSERT_EQ(avail.memory_bytes, 100u);
+    ASSERT_EQ(avail.cpu_units, 10u);
+
+    /* Unreleased audit receipt reports obligation_leak_free == 0. */
+    req_cap = asx_capability_budget_with_cpu_units(
+        asx_capability_budget_with_memory_bytes(asx_capability_budget_unspecified(), 5u), 1u);
+    asx_capacity_ticket_request_init(&req, &req_cap, &reqs, ASX_CAPACITY_WORK_OPTIONAL_BACKGROUND,
+                                     "unreleased audit");
+    ASSERT_EQ(asx_capacity_pool_reserve(&pool, &cx_b, &req, &t_bad, &refusal), ASX_OK);
+    ASSERT_EQ(asx_capacity_ticket_unreleased_receipt(&t_bad, &receipt), ASX_OK);
+    ASSERT_EQ(receipt.status, ASX_CAPACITY_TICKET_UNRELEASED);
+    ASSERT_EQ(receipt.obligation_leak_free, 0);
+    teardown();
+}
+
+TEST(gh7_constrained_unsupported_dimensions_and_fixed_memory_overflow) {
+    asx_scope parent;
+    asx_child_scope_options opts;
+    asx_child_scope child;
+    asx_child_scope opened[ASX_MAX_REGIONS];
+    asx_capacity_pool pool;
+    asx_capability_budget cap;
+    asx_capability_refusal refusal;
+    uint32_t before_regions;
+    uint32_t opened_count = 0u;
+    uint32_t i;
+    asx_status st;
+
+    setup();
+    ASSERT_EQ(asx_scope_init(&parent, g_rid, &g_cx, asx_budget_from_polls(32u)), ASX_OK);
+
+    /* 1. Unsupported dimension rejected BEFORE allocating any region slot or pool. */
+    before_regions = asx_runtime_region_count(&g_rt);
+    asx_child_scope_options_init(&opts);
+    opts.has_capability_budget = 1;
+    opts.capability_budget =
+        asx_capability_budget_with_artifact_bytes(asx_capability_budget_unspecified(), 4096u);
+    opts.unsupported_dimension_mask = asx_capability_dimension_mask(ASX_CAPABILITY_ARTIFACT_BYTES);
+    ASSERT_EQ(asx_scope_open_child(&parent, &opts, NULL, &child), ASX_E_CAPABILITY_BUDGET_REFUSED);
+    ASSERT_EQ(child.refusal.kind, ASX_CAPABILITY_UNSUPPORTED);
+    ASSERT_EQ(child.refusal.dimension, ASX_CAPABILITY_ARTIFACT_BYTES);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_INIT);
+    ASSERT_EQ(child.child_region, ASX_INVALID_ID);
+    ASSERT_EQ(asx_runtime_region_count(&g_rt), before_regions);
+
+    cap = asx_capability_budget_with_artifact_bytes(asx_capability_budget_unspecified(), 512u);
+    ASSERT_EQ(asx_capacity_pool_init(&pool, g_rid, &cap,
+                                     asx_capability_dimension_mask(ASX_CAPABILITY_ARTIFACT_BYTES),
+                                     &refusal),
+              ASX_E_CAPABILITY_BUDGET_REFUSED);
+    ASSERT_EQ(refusal.kind, ASX_CAPABILITY_UNSUPPORTED);
+    ASSERT_EQ(refusal.dimension, ASX_CAPABILITY_ARTIFACT_BYTES);
+
+    /* 2. Fixed-memory profile overflow rejects cleanly without partial child creation. */
+    for (i = 0u; i < ASX_MAX_REGIONS; i++) {
+        st = asx_scope_open_child(&parent, NULL, NULL, &opened[opened_count]);
+        if (st == ASX_OK) {
+            opened_count++;
+            continue;
+        }
+        ASSERT_EQ(st, ASX_E_RESOURCE_EXHAUSTED);
+        ASSERT_EQ(opened[opened_count].phase, ASX_CHILD_SCOPE_INIT);
+        ASSERT_EQ(opened[opened_count].child_region, ASX_INVALID_ID);
+        break;
+    }
+    ASSERT_TRUE(opened_count > 0u);
+    before_regions = asx_runtime_region_count(&g_rt);
+    ASSERT_EQ(asx_scope_open_child(&parent, NULL, NULL, &child), ASX_E_RESOURCE_EXHAUSTED);
+    ASSERT_EQ(asx_runtime_region_count(&g_rt), before_regions);
+    ASSERT_EQ(child.phase, ASX_CHILD_SCOPE_INIT);
+    ASSERT_EQ(child.child_region, ASX_INVALID_ID);
+    teardown();
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -922,6 +1425,11 @@ int main(void) {
     RUN_TEST(scope_finish_uninitialized_or_invalid_authority_refuses_before_close);
     RUN_TEST(scope_finish_poison_and_stale_region_preserve_saved_body_and_budget);
     RUN_TEST(scope_finish_finalizer_reentry_keeps_first_body_and_cancel_reason);
+
+    /* GH #7: child scope construction, result ownership, capacity tickets, constrained builds */
+    RUN_TEST(gh7_child_scope_success_error_cancel_cleanup_failure_and_retry);
+    RUN_TEST(gh7_capacity_ticket_sibling_contention_cancel_retry_and_conservation);
+    RUN_TEST(gh7_constrained_unsupported_dimensions_and_fixed_memory_overflow);
 
     TEST_REPORT();
     return test_failures;

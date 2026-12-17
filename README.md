@@ -1476,7 +1476,7 @@ Budgets are **enforced**, not advisory. Regions carry a budget that child region
 | poll quota | decremented per poll; at zero the task is cancelled | `POLL_QUOTA` |
 | cost quota | `asx_task_consume_cost(self, n)` charges abstract cost, as Rust's `Budget::consume_cost`: a charge the quota cannot cover is refused (`ASX_E_COST_QUOTA_EXHAUSTED`, nothing changes); a checkpoint that finds the quota spent to exactly 0 cancels the task | `COST_BUDGET` |
 
-Separate from that budget, a region and a Cx carry a **capability budget** (`asx_capability_budget`, Rust's `CapabilityBudget`): optional envelopes for memory, CPU, I/O, cleanup and artifact bytes. A child region's is the meet of its parent's and its own (a dimension only one side has is kept, both give the smaller), so it can only tighten; a Cx loads its region's at init and `asx_cx_apply_child_capability_budget` narrows it. Admission can require dimensions: a child opened with `asx_region_open_child_with_capability_budget`, or by a task through `asx_cx_open_child_region`, is refused with `ASX_E_CAPABILITY_BUDGET_REFUSED` (and the dimension in `asx_capability_refusal`) when a required one is missing or spent, before any slot is taken. As in Rust nothing else is gated on it: it bounds what a child can be given, and the consumption side (capacity tickets) is not ported (`bd-sbgy`).
+Separate from that budget, a region and a Cx carry a **capability budget** (`asx_capability_budget`, Rust's `CapabilityBudget`): optional envelopes for memory, CPU, I/O, cleanup and artifact bytes. A child region's is the meet of its parent's and its own (a dimension only one side has is kept, both give the smaller), so it can only tighten; a Cx loads its region's at init and `asx_cx_apply_child_capability_budget` narrows it. Admission can require dimensions: a child opened with `asx_region_open_child_with_capability_budget`, `asx_scope_open_child`, or `asx_cx_open_child_region` is refused with `ASX_E_CAPABILITY_BUDGET_REFUSED` (and the dimension in `asx_capability_refusal`) when a required dimension is missing, spent, or masked off as `ASX_CAPABILITY_UNSUPPORTED` by a constrained build (`ASX_CAPABILITY_UNSUPPORTED_DIMENSIONS` or `unsupported_dimension_mask`), before any slot is taken. Bounded reservation, consumption, split/lend, cancellation revocation, and conservation accounting are provided by `<asx/cx/capacity_ticket.h>` (`asx_capacity_pool` and `asx_capacity_ticket`, porting Rust `cx/capacity_ticket.rs` with exact SplitMix64 sibling nonce folding and unit conservation `available + reserved + committed == limit`).
 
 ### Cancellation Protocol and Severity Lattice
 
@@ -1855,9 +1855,13 @@ scope's remaining budget and do not request cancellation again; a cancelled
 retry may omit the original reason. Supply a reason only for a cancelled
 body. That outcome selects the close path and is not joined into
 `asx_region_get_close_outcome`, which aggregates completed child-task outcomes.
-These C outcomes carry severity only. The scope wraps a region supplied by
-the caller; it does not yet provide Rust's child-region factory or typed body
-result (`bd-9kll.3.4`, `bd-9kll.3.14`). Async finalizers are registered on the
+For child-region construction with a caller-owned typed result slot, use
+`asx_scope_open_child`, `asx_scope_result_slot`, and `asx_child_scope_run`:
+unsupported dimensions and capability requirements are validated before any
+region slot is allocated, the body executes at most once across close retries,
+non-OK bodies drop any partial value cleanly, and `asx_child_scope_body_outcome`
+remains strictly separate from `asx_child_scope_cleanup_outcome` and
+`asx_child_scope_finalization_report`. Async finalizers are registered on the
 region with `asx_region_defer_async` (see Cleanup Stacks).
 
 An `asx_cx` is a plain struct the caller owns; its budget, clock and entropy pointers borrow caller-owned storage, so creating or narrowing one allocates nothing. The design mirrors Rust's ownership-based authority model, adapted for C's manual lifetime management.

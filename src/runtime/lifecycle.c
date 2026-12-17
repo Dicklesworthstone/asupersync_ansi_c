@@ -2256,7 +2256,12 @@ asx_status asx_region_open_with_capability_budget(const asx_runtime *rt,
                                                   const asx_capability_budget *capability_budget,
                                                   asx_region_id *out_id) {
     asx_region_slot *slot;
-    asx_status st = asx_region_open(rt, out_id);
+    asx_status st;
+    if (capability_budget != NULL) {
+        st = asx_capability_budget_check_supported(capability_budget, NULL, 0u, NULL);
+        if (st != ASX_OK) return st;
+    }
+    st = asx_region_open(rt, out_id);
     if (st != ASX_OK) return st;
     st = asx_region_slot_lookup(*out_id, &slot);
     if (st != ASX_OK) return st;

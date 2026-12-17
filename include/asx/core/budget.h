@@ -114,11 +114,21 @@ typedef struct {
     uint8_t artifact_bytes;
 } asx_capability_requirements;
 
-/* Why admission was refused (Rust CapabilityBudgetRefusal). */
+/* Compile-time constrained-build mask of unsupported capability dimensions
+ * (bitmask of 1u << asx_capability_dimension). Defaults to 0 (all 5 dimensions
+ * supported). Constrained profiles may define this via CFLAGS so unsupported
+ * dimensions are rejected before allocating a region slot or capacity ticket. */
+#ifndef ASX_CAPABILITY_UNSUPPORTED_DIMENSIONS
+#define ASX_CAPABILITY_UNSUPPORTED_DIMENSIONS 0u
+#endif
+
+/* Why admission was refused (Rust CapabilityBudgetRefusal, extended with
+ * constrained-build unsupported-dimension refusal). */
 typedef enum {
     ASX_CAPABILITY_REFUSAL_NONE = 0,
     ASX_CAPABILITY_MISSING_REQUIRED = 1, /* no inherited or child limit */
-    ASX_CAPABILITY_EXHAUSTED = 2         /* present but already spent (0, or an exhausted budget) */
+    ASX_CAPABILITY_EXHAUSTED = 2,        /* present but already spent (0, or an exhausted budget) */
+    ASX_CAPABILITY_UNSUPPORTED = 3       /* dimension disabled by constrained build/profile */
 } asx_capability_refusal_kind;
 
 typedef struct {
@@ -175,5 +185,19 @@ ASX_API ASX_MUST_USE asx_status asx_capability_budget_plan_child(
  * "cpu_units", "io_bytes", "cleanup", "artifact_bytes"; "unknown" for a value
  * that is not one. */
 ASX_API const char *asx_capability_dimension_str(asx_capability_dimension dimension);
+
+/* Bitmask bit for a single capability dimension (0 if out of range). */
+ASX_API uint8_t asx_capability_dimension_mask(asx_capability_dimension dimension);
+
+/* Compile-time constrained-build unsupported dimension mask. */
+ASX_API uint8_t asx_capability_unsupported_dimensions(void);
+
+/* Check `b` and `req` against `unsupported_mask` (combined with compile-time
+ * ASX_CAPABILITY_UNSUPPORTED_DIMENSIONS) in canonical dimension order before
+ * allocating any region slot or ticket. Returns ASX_OK or
+ * ASX_E_CAPABILITY_BUDGET_REFUSED with refusal->kind == ASX_CAPABILITY_UNSUPPORTED. */
+ASX_API ASX_MUST_USE asx_status asx_capability_budget_check_supported(
+    const asx_capability_budget *b, const asx_capability_requirements *req,
+    uint8_t unsupported_mask, asx_capability_refusal *refusal);
 
 #endif /* ASX_CORE_BUDGET_H */

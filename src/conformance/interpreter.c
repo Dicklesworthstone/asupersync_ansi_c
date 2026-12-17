@@ -1489,11 +1489,14 @@ static uint32_t capability_budget_node(const asx_capability_budget *b) {
 /* A refusal as the observation value: Rust's CapabilityBudgetRefusal,
  * MissingRequired(dim) or Exhausted(dim). */
 static uint32_t capability_refusal_node(const asx_capability_refusal *r) {
+    const char *kind_str = "exhausted";
     uint32_t o = asx_json_new_object(g_out);
-    asx_json_set(g_out, o, "kind",
-                 asx_json_new_string(g_out, r->kind == ASX_CAPABILITY_MISSING_REQUIRED
-                                                ? "missing_required"
-                                                : "exhausted"));
+    if (r->kind == ASX_CAPABILITY_MISSING_REQUIRED) {
+        kind_str = "missing_required";
+    } else if (r->kind == ASX_CAPABILITY_UNSUPPORTED) {
+        kind_str = "unsupported";
+    }
+    asx_json_set(g_out, o, "kind", asx_json_new_string(g_out, kind_str));
     asx_json_set(g_out, o, "dimension",
                  asx_json_new_string(g_out, asx_capability_dimension_str(r->dimension)));
     return o;

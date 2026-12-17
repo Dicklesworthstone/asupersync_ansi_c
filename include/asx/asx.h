@@ -36,6 +36,7 @@
 #include <asx/asx_ids.h>
 
 /* Capability context and structured concurrency */
+#include <asx/cx/capacity_ticket.h>
 #include <asx/cx/cx.h>
 #include <asx/cx/scope.h>
 

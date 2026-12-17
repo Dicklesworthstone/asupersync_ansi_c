@@ -218,6 +218,7 @@ asx_status asx_capability_budget_validate(const asx_capability_budget *b,
     asx_capability_budget none = asx_capability_budget_unspecified();
     asx_capability_requirements no_req = {0};
     asx_capability_refusal_kind kind;
+    asx_status st;
 
     if (refusal != NULL) {
         refusal->kind = ASX_CAPABILITY_REFUSAL_NONE;
@@ -225,6 +226,9 @@ asx_status asx_capability_budget_validate(const asx_capability_budget *b,
     }
     if (b == NULL) b = &none;
     if (req == NULL) req = &no_req;
+
+    st = asx_capability_budget_check_supported(b, req, 0u, refusal);
+    if (st != ASX_OK) return st;
 
     /* The order is Rust's: memory, cpu, io, cleanup, artifact. */
     kind = cap_require_u64(req->memory_bytes != 0u, b->has_memory_bytes, b->memory_bytes);
@@ -276,4 +280,53 @@ const char *asx_capability_dimension_str(asx_capability_dimension dimension) {
     case ASX_CAPABILITY_DIMENSION_COUNT: break;
     }
     return "unknown";
+}
+
+uint8_t asx_capability_dimension_mask(asx_capability_dimension dimension) {
+    if ((int)dimension < 0 || dimension >= ASX_CAPABILITY_DIMENSION_COUNT) return 0u;
+    return (uint8_t)(1u << (unsigned)dimension);
+}
+
+uint8_t asx_capability_unsupported_dimensions(void) {
+    return (uint8_t)((unsigned)ASX_CAPABILITY_UNSUPPORTED_DIMENSIONS & 0x1Fu);
+}
+
+asx_status asx_capability_budget_check_supported(const asx_capability_budget *b,
+                                                 const asx_capability_requirements *req,
+                                                 uint8_t unsupported_mask,
+                                                 asx_capability_refusal *refusal) {
+    asx_capability_budget none = asx_capability_budget_unspecified();
+    asx_capability_requirements no_req = {0};
+    uint8_t mask =
+        (uint8_t)((unsigned)unsupported_mask | (unsigned)asx_capability_unsupported_dimensions());
+
+    if (refusal != NULL) {
+        refusal->kind = ASX_CAPABILITY_REFUSAL_NONE;
+        refusal->dimension = ASX_CAPABILITY_MEMORY_BYTES;
+    }
+    if (mask == 0u) return ASX_OK;
+    if (b == NULL) b = &none;
+    if (req == NULL) req = &no_req;
+
+    if ((mask & asx_capability_dimension_mask(ASX_CAPABILITY_MEMORY_BYTES)) != 0u &&
+        (b->has_memory_bytes || req->memory_bytes != 0u)) {
+        return cap_refuse(refusal, ASX_CAPABILITY_UNSUPPORTED, ASX_CAPABILITY_MEMORY_BYTES);
+    }
+    if ((mask & asx_capability_dimension_mask(ASX_CAPABILITY_CPU_UNITS)) != 0u &&
+        (b->has_cpu_units || req->cpu_units != 0u)) {
+        return cap_refuse(refusal, ASX_CAPABILITY_UNSUPPORTED, ASX_CAPABILITY_CPU_UNITS);
+    }
+    if ((mask & asx_capability_dimension_mask(ASX_CAPABILITY_IO_BYTES)) != 0u &&
+        (b->has_io_bytes || req->io_bytes != 0u)) {
+        return cap_refuse(refusal, ASX_CAPABILITY_UNSUPPORTED, ASX_CAPABILITY_IO_BYTES);
+    }
+    if ((mask & asx_capability_dimension_mask(ASX_CAPABILITY_CLEANUP)) != 0u &&
+        (b->has_cleanup_budget || req->cleanup != 0u)) {
+        return cap_refuse(refusal, ASX_CAPABILITY_UNSUPPORTED, ASX_CAPABILITY_CLEANUP);
+    }
+    if ((mask & asx_capability_dimension_mask(ASX_CAPABILITY_ARTIFACT_BYTES)) != 0u &&
+        (b->has_artifact_bytes || req->artifact_bytes != 0u)) {
+        return cap_refuse(refusal, ASX_CAPABILITY_UNSUPPORTED, ASX_CAPABILITY_ARTIFACT_BYTES);
+    }
+    return ASX_OK;
 }
