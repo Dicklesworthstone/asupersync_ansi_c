@@ -71,6 +71,8 @@ static int g_pressure_triggered;
 static uint32_t g_cancel_streak_limit = 16u;
 static asx_scheduling_metrics g_metrics;
 static asx_parallel_admission_decision g_last_admission;
+static int g_has_shutdown_report;
+static asx_finalization_report g_last_shutdown_report;
 
 static void sat_inc_u32(uint32_t *value) {
     if (value != NULL && *value < UINT32_MAX) { (*value)++; }
@@ -576,6 +578,8 @@ asx_status asx_parallel_init(const asx_parallel_config *cfg) {
         memset(g_workers[i].lane_depths, 0, sizeof(g_workers[i].lane_depths));
     }
 
+    g_has_shutdown_report = 0;
+    memset(&g_last_shutdown_report, 0, sizeof(g_last_shutdown_report));
     g_initialized = 1;
     return ASX_OK;
 }
@@ -586,6 +590,8 @@ void asx_parallel_reset(void) {
     memset(&g_config, 0, sizeof(g_config));
     memset(&g_metrics, 0, sizeof(g_metrics));
     memset(&g_last_admission, 0, sizeof(g_last_admission));
+    memset(&g_last_shutdown_report, 0, sizeof(g_last_shutdown_report));
+    g_has_shutdown_report = 0;
     parallel_reset_routing();
     g_cancel_streak_limit = 16u;
     g_initialized = 0;
@@ -1150,6 +1156,36 @@ static asx_status parallel_return_quiescent(uint32_t round) {
     return ASX_OK;
 }
 
+static asx_status parallel_finish_empty_lanes(asx_kernel *k, asx_region_id region, uint32_t round) {
+    asx_region_slot *rslot = NULL;
+    asx_finalization_report report;
+
+    if (asx_region_slot_lookup(region, &rslot) == ASX_OK) {
+        asx_region_fill_finalization_report_internal(region, rslot, &report);
+        if (rslot->state == ASX_REGION_FINALIZING) {
+            if (rslot->poisoned && (asx_region_finalizer_outstanding_internal(rslot) ||
+                                    report.unresolved_obligations > 0u)) {
+                rslot->finalization.disposition = ASX_FINALIZE_POISONED;
+                rslot->finalization.last_status = ASX_E_REGION_POISONED;
+                return parallel_return_refused(ASX_E_REGION_POISONED);
+            }
+            if (!rslot->finalizer.active && asx_cleanup_pending(&rslot->cleanup) > 0u) {
+                asx_status why = rslot->finalization.last_status != ASX_OK
+                                     ? rslot->finalization.last_status
+                                     : ASX_E_RESOURCE_EXHAUSTED;
+                return parallel_return_refused(why);
+            }
+            if (report.unresolved_obligations > 0u) {
+                rslot->finalization.disposition = ASX_FINALIZE_UNRESOLVED_OBLIGATIONS;
+                rslot->finalization.last_status = ASX_E_OBLIGATIONS_UNRESOLVED;
+                return parallel_return_refused(ASX_E_OBLIGATIONS_UNRESOLVED);
+            }
+        }
+    }
+    (void)k;
+    return parallel_return_quiescent(round);
+}
+
 static uint64_t asx_trace_task_transition_aux(asx_task_state from, asx_task_state to) {
     return ((uint64_t)(uint32_t)from << 32) | (uint64_t)(uint32_t)to;
 }
@@ -1347,7 +1383,13 @@ static asx_status parallel_run_impl(asx_region_id region, asx_budget *budget) {
         now = g_lanes[ASX_LANE_TIMED].count > 0u ? parallel_now(k) : 0u;
 
         total_active = asx_lane_total_tasks();
-        if (total_active == 0) { return parallel_return_quiescent(round); }
+        if (total_active == 0) {
+            asx_region_advance_internal(region);
+            if (asx_region_admit_finalizer_for_internal(k, region) > 0u) {
+                total_active = asx_lane_total_tasks();
+            }
+            if (total_active == 0) { return parallel_finish_empty_lanes(k, region, round); }
+        }
 
         /* Compute per-lane budgets for this round */
         compute_lane_quotas(asx_budget_polls(budget), quotas);
@@ -1676,7 +1718,7 @@ static asx_status parallel_run_impl(asx_region_id region, asx_budget *budget) {
                     asx_region_settle_internal(
                         asx_region_handle_for_slot(k, (uint32_t)(rslot - k->regions)));
 
-                    if (!panicked && !was_cancelled) {
+                    if (!panicked && !was_cancelled && !t->finalizer) {
                         asx_status fc_ = asx_region_contain_fault(region, poll_result);
                         if (fc_ != ASX_OK &&
                             asx_containment_policy_active() != ASX_CONTAIN_POISON_REGION) {
@@ -1723,7 +1765,11 @@ static asx_status parallel_run_impl(asx_region_id region, asx_budget *budget) {
             }
         }
 
-        if (asx_lane_total_tasks() == 0) { return parallel_return_quiescent(round); }
+        if (asx_lane_total_tasks() == 0) {
+            asx_region_advance_internal(region);
+            if (asx_region_admit_finalizer_for_internal(k, region) > 0u) { continue; }
+            return parallel_finish_empty_lanes(k, region, round);
+        }
 
         if (!any_polled) {
             uint32_t parked = 0u;
@@ -1761,6 +1807,7 @@ static asx_status parallel_run_impl(asx_region_id region, asx_budget *budget) {
 
 asx_status asx_parallel_run(asx_region_id region, asx_budget *budget) {
     asx_status st;
+    asx_region_slot *rslot = NULL;
 
     /* A poll cannot start a run inside the run: the lanes are the run's. */
     if (g_run_active) { return ASX_E_INVALID_STATE; }
@@ -1768,8 +1815,20 @@ asx_status asx_parallel_run(asx_region_id region, asx_budget *budget) {
     g_run_admission_status = ASX_OK;
     g_run_active = 1;
     st = parallel_run_impl(region, budget);
+    if (g_initialized && asx_region_slot_lookup(region, &rslot) == ASX_OK) {
+        asx_region_fill_finalization_report_internal(region, rslot, &g_last_shutdown_report);
+        g_has_shutdown_report = 1;
+    }
     g_run_active = 0;
     return st;
+}
+
+asx_status asx_parallel_get_shutdown_report(asx_finalization_report *out) {
+    if (out == NULL) return ASX_E_INVALID_ARGUMENT;
+    if (!g_initialized) return ASX_E_INVALID_STATE;
+    if (!g_has_shutdown_report) return ASX_E_NOT_FOUND;
+    *out = g_last_shutdown_report;
+    return ASX_OK;
 }
 
 /* -------------------------------------------------------------------

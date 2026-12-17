@@ -251,6 +251,14 @@ static asx_status asx_region_finalize_one(asx_region_id id, asx_region_slot *r) 
     }
 
     if (r->state == ASX_REGION_FINALIZING) {
+        /* A poisoned region cannot spawn cleanup tasks: report explicit
+         * irrecoverable failure rather than stalling in PENDING or falsely
+         * transitioning to CLOSED while cleanup or obligations remain. */
+        if (r->poisoned && asx_region_finalizer_outstanding_internal(r)) {
+            r->finalization.disposition = ASX_FINALIZE_POISONED;
+            r->finalization.last_status = ASX_E_REGION_POISONED;
+            return ASX_E_REGION_POISONED;
+        }
         /* Every finalizer, sync or async, runs as a task of the region
          * that the next lab step spawns (the admission), one at a time as
          * Rust does (drain_ready_async_finalizers_in promotes a sync one,
@@ -262,14 +270,27 @@ static asx_status asx_region_finalize_one(asx_region_id id, asx_region_slot *r) 
         if (r->finalizer.active) return ASX_E_QUIESCENCE_TASKS_LIVE;
         if (asx_cleanup_pending(&r->cleanup) > 0u) return ASX_E_PENDING;
         if (r->task_count > 0u) return ASX_E_QUIESCENCE_TASKS_LIVE;
+        if (r->poisoned && asx_region_obligations_resolved(id) != ASX_OK) {
+            r->finalization.disposition = ASX_FINALIZE_POISONED;
+            r->finalization.last_status = ASX_E_REGION_POISONED;
+            return ASX_E_REGION_POISONED;
+        }
 
         /* Audit only after finalizers and their cleanup tasks have finished,
          * so they can resolve obligations before the leak policy applies. */
         (void)asx_ghost_check_obligation_leaks(id);
         st = asx_region_audit_leaks_internal(id);
-        if (st != ASX_OK) return st;
+        if (st != ASX_OK) {
+            r->finalization.disposition = ASX_FINALIZE_UNRESOLVED_OBLIGATIONS;
+            r->finalization.last_status = st;
+            return st;
+        }
         st = asx_region_set_state(id, r, ASX_REGION_CLOSED);
         if (st != ASX_OK) return st;
+        if (r->finalization.finalizers_exhausted == 0u) {
+            r->finalization.disposition = ASX_FINALIZE_COMPLETE;
+            r->finalization.last_status = ASX_OK;
+        }
         asx_region_finalizing_leave_internal(id);
         asx_region_unlink_from_parent(id, r);
         asx_trace_emit_internal(asx_kernel_of(id), ASX_TRACE_REGION_CLOSED, id, 0);
@@ -345,12 +366,18 @@ static asx_status asx_region_close_pass(asx_region_id id, asx_budget *budget,
         if (asx_region_slot_lookup(drain_regions[i - 1u], &rs) != ASX_OK) continue;
         st = asx_region_finalize_one(drain_regions[i - 1u], rs);
         if (st != ASX_OK) {
+            if (rs->poisoned && st == ASX_E_REGION_POISONED) return st;
             /* An ancestor of a region with a finalizer outstanding waits
              * for it in DRAINING (PENDING): it too is for the next pass. */
             if (retry != NULL && (asx_region_finalizer_outstanding_internal(rs) ||
                                   (*retry && st == ASX_E_PENDING))) {
                 *retry = 1;
                 continue;
+            }
+            if (retry == NULL && st == ASX_E_PENDING &&
+                rs->finalization.disposition == ASX_FINALIZE_SLOT_DENIED &&
+                rs->finalization.last_status != ASX_OK) {
+                return rs->finalization.last_status;
             }
             return st;
         }
@@ -607,18 +634,80 @@ void asx_region_finalizer_task_done_internal(asx_region_slot *r, const asx_task_
  * escalation is read the same way: ASX_FINALIZER_BOUNDED_LOG notes the
  * first poll past the budget in the log, SOFT stays silent, and the opt-in
  * BOUNDED_PANIC completes the finalizer PANICKED at that poll instead. */
+static asx_status finalizer_enforce_ceiling(const asx_kernel *k, asx_region_slot *r,
+                                            asx_region_finalizer *f, int post_poll) {
+    const asx_budget *live_ceiling;
+    asx_time now;
+    int quota_exceeded;
+
+    live_ceiling = asx_region_ceiling_internal(r);
+    if (live_ceiling != NULL) {
+        f->ceiling = f->has_ceiling ? asx_budget_meet(&f->ceiling, live_ceiling) : *live_ceiling;
+        f->has_ceiling = 1;
+    }
+    if (!f->has_ceiling) return ASX_OK;
+
+    /* Rust BudgetedFinalizer::poll_inner (record/finalizer.rs:484-530):
+     * deadline checks precede poll quota checks, both before and after poll. */
+    now = asx_cancel_now_internal(k);
+    if (asx_budget_is_past_deadline(&f->ceiling, now)) {
+        if (!f->exhausted) {
+            f->exhausted = 1;
+            if (finalizer_escalation_of(k) != ASX_FINALIZER_SOFT) {
+                (void)asx_runtime_log_write(ASX_LOG_WARN,
+                                            "async finalizer exceeded region shutdown deadline");
+            }
+        }
+        r->finalization.finalizers_exhausted++;
+        r->finalization.disposition = ASX_FINALIZE_CEILING_EXHAUSTED;
+        r->finalization.last_status = ASX_E_TIMED_OUT;
+        return ASX_E_TIMED_OUT;
+    }
+
+    quota_exceeded =
+        post_poll ? (f->polls > f->ceiling.poll_quota) : (f->polls >= f->ceiling.poll_quota);
+    if (quota_exceeded) {
+        if (!f->exhausted) {
+            f->exhausted = 1;
+            if (finalizer_escalation_of(k) != ASX_FINALIZER_SOFT) {
+                (void)asx_runtime_log_write(
+                    ASX_LOG_WARN, "async finalizer exceeded region shutdown poll ceiling");
+            }
+        }
+        r->finalization.finalizers_exhausted++;
+        r->finalization.disposition = ASX_FINALIZE_CEILING_EXHAUSTED;
+        r->finalization.last_status = ASX_E_POLL_BUDGET_EXHAUSTED;
+        return ASX_E_POLL_BUDGET_EXHAUSTED;
+    }
+
+    return ASX_OK;
+}
+
 static asx_status asx_finalizer_task_poll(void *user_data, asx_task_id self) {
     const asx_kernel *k = asx_kernel_of(self);
     asx_region_slot *r = (asx_region_slot *)user_data;
     asx_region_finalizer *f = &r->finalizer;
-    int spent = f->polls >= f->poll_budget || asx_cancel_now_internal(k) >= f->deadline;
+    asx_status ceiling_st;
+    asx_status poll_st;
+    int spent;
+
     if (k == NULL) return ASX_E_INVALID_STATE; /* the scheduler polls a task of its own kernel */
+
+    ceiling_st = finalizer_enforce_ceiling(k, r, f, 0);
+    if (ceiling_st != ASX_OK) return ceiling_st;
+
     if (f->sync) {
-        /* One call that cannot suspend: it has no budget to run past. */
+        /* One call that cannot suspend: charge poll, run, then recheck ceiling. */
         f->polls++;
+        r->finalization.polls_charged++;
         f->run.fn(f->data);
+        ceiling_st = finalizer_enforce_ceiling(k, r, f, 1);
+        if (ceiling_st != ASX_OK) return ceiling_st;
+        r->finalization.finalizers_completed++;
         return ASX_OK;
     }
+
+    spent = f->polls >= f->poll_budget || asx_cancel_now_internal(k) >= f->deadline;
     if (spent && !f->exhausted) {
         f->exhausted = 1;
         if (finalizer_escalation_of(k) != ASX_FINALIZER_SOFT) {
@@ -626,10 +715,138 @@ static asx_status asx_finalizer_task_poll(void *user_data, asx_task_id self) {
         }
     }
     if (spent && finalizer_escalation_of(k) == ASX_FINALIZER_BOUNDED_PANIC) {
+        r->finalization.finalizers_exhausted++;
+        r->finalization.disposition = ASX_FINALIZE_CEILING_EXHAUSTED;
+        r->finalization.last_status = ASX_E_POLL_BUDGET_EXHAUSTED;
         return asx_task_panic(self, "async finalizer exceeded its budget");
     }
+
     f->polls++;
-    return f->run.poll(f->data, self);
+    r->finalization.polls_charged++;
+    poll_st = f->run.poll(f->data, self);
+
+    ceiling_st = finalizer_enforce_ceiling(k, r, f, 1);
+    if (ceiling_st != ASX_OK) return ceiling_st;
+
+    if (poll_st == ASX_OK) { r->finalization.finalizers_completed++; }
+    return poll_st;
+}
+
+static uint32_t asx_region_admit_finalizer_slot_internal(asx_kernel *k, uint32_t slot_idx) {
+    asx_region_slot *r;
+    asx_cleanup_fn fn = NULL;
+    asx_cleanup_poll_fn poll = NULL;
+    void *data = NULL;
+    const asx_budget *ceiling;
+    asx_budget budget;
+    asx_task_id tid;
+    asx_status st;
+    asx_time now;
+
+    if (k == NULL || slot_idx >= ASX_MAX_REGIONS) return 0u;
+    r = &k->regions[slot_idx];
+    if (!r->alive || r->state != ASX_REGION_FINALIZING) return 0u;
+    if (r->poisoned) {
+        if (asx_region_finalizer_outstanding_internal(r)) {
+            r->finalization.disposition = ASX_FINALIZE_POISONED;
+            r->finalization.last_status = ASX_E_REGION_POISONED;
+        }
+        return 0u;
+    }
+    if (r->finalizer.active) return 0u;
+    if (asx_cleanup_take(&r->cleanup, &fn, &poll, &data) != ASX_OK) return 0u;
+
+    /* finalizer_budget().with_deadline(now + FINALIZER_TIME_BUDGET_NANOS)
+     * (state.rs:8878-8881) met with any region shutdown ceiling
+     * (record/finalizer.rs BudgetedFinalizer, state.rs:8615). */
+    now = asx_cancel_now_internal(k);
+    budget = asx_budget_from_polls(finalizer_poll_budget_of(k));
+    budget.deadline = finalizer_time_budget_ns_of(k) > UINT64_MAX - now
+                          ? UINT64_MAX
+                          : now + finalizer_time_budget_ns_of(k);
+    ceiling = asx_region_ceiling_internal(r);
+    if (ceiling != NULL) { budget = asx_budget_meet(&budget, ceiling); }
+
+    r->finalizer.active = 1;
+    r->finalizer.sync = fn != NULL;
+    if (fn != NULL) {
+        r->finalizer.run.fn = fn;
+    } else {
+        r->finalizer.run.poll = poll;
+    }
+    r->finalizer.data = data;
+    r->finalizer.polls = 0u;
+    r->finalizer.poll_budget = finalizer_poll_budget_of(k);
+    r->finalizer.deadline = finalizer_time_budget_ns_of(k) > UINT64_MAX - now
+                                ? UINT64_MAX
+                                : now + finalizer_time_budget_ns_of(k);
+    r->finalizer.has_ceiling = ceiling != NULL ? 1 : 0;
+    r->finalizer.ceiling = ceiling != NULL ? *ceiling : asx_budget_infinite();
+    r->finalizer.exhausted = 0;
+
+    st = asx_task_spawn_finalizer_internal(asx_region_handle_for_slot(k, slot_idx),
+                                           asx_finalizer_task_poll, r, &budget, &tid);
+    if (st != ASX_OK) {
+        /* Preserve LIFO order by restoring the entry on the cleanup stack, and
+         * record an explicit slot-denial / poison disposition so callers see why
+         * cleanup could not start. */
+        asx_cleanup_handle h;
+        asx_status push_st;
+        r->finalizer.active = 0;
+        push_st = fn != NULL ? asx_cleanup_push(&r->cleanup, fn, data, &h)
+                             : asx_cleanup_push_async(&r->cleanup, poll, data, &h);
+        (void)push_st;
+        r->finalization.finalizers_denied_slot++;
+        r->finalization.last_status = st;
+        r->finalization.disposition =
+            (st == ASX_E_REGION_POISONED) ? ASX_FINALIZE_POISONED : ASX_FINALIZE_SLOT_DENIED;
+        return 0u;
+    }
+
+    r->finalizer.task_slot = (uint32_t)asx_handle_slot(tid);
+    if (r->finalization.disposition == ASX_FINALIZE_NONE ||
+        r->finalization.disposition == ASX_FINALIZE_SLOT_DENIED) {
+        r->finalization.disposition = ASX_FINALIZE_PENDING;
+        r->finalization.last_status = ASX_OK;
+    }
+    return 1u;
+}
+
+uint32_t asx_region_admit_finalizer_for_internal(asx_kernel *k, asx_region_id region) {
+    asx_region_slot *r;
+    if (k == NULL) return 0u;
+    if (asx_region_slot_lookup(region, &r) != ASX_OK) return 0u;
+    if (asx_kernel_of(region) != k) return 0u;
+    return asx_region_admit_finalizer_slot_internal(k, (uint32_t)asx_handle_slot(region));
+}
+
+static int region_slot_in_subtree(const asx_kernel *k, uint32_t slot_idx, asx_region_id root) {
+    asx_region_id cur;
+    uint32_t depth;
+
+    if (k == NULL || slot_idx >= k->region_count || !k->regions[slot_idx].alive) return 0;
+    cur = asx_region_handle_for_slot(k, slot_idx);
+    for (depth = 0u; depth < ASX_MAX_REGIONS && cur != ASX_INVALID_ID; depth++) {
+        asx_region_slot *r;
+        ASX_CHECKPOINT_WAIVER("bounded: depth < ASX_MAX_REGIONS");
+        if (cur == root) return 1;
+        if (asx_region_slot_lookup(cur, &r) != ASX_OK) return 0;
+        cur = r->parent_id;
+    }
+    return 0;
+}
+
+uint32_t asx_region_admit_finalizers_subtree_internal(asx_kernel *k, asx_region_id region) {
+    uint32_t admitted = 0u;
+    uint32_t i;
+
+    if (k == NULL) return 0u;
+    for (i = 0; i < k->finalizing_count; i++) {
+        ASX_CHECKPOINT_WAIVER("bounded: k->finalizing_count <= ASX_MAX_REGIONS");
+        if (!region_slot_in_subtree(k, k->finalizing[i], region)) continue;
+        admitted += asx_region_admit_finalizer_slot_internal(k, k->finalizing[i]);
+    }
+    return admitted;
 }
 
 uint32_t asx_region_admit_finalizers_internal(asx_kernel *k) {
@@ -638,55 +855,73 @@ uint32_t asx_region_admit_finalizers_internal(asx_kernel *k) {
 
     for (i = 0; i < k->finalizing_count; i++) {
         ASX_CHECKPOINT_WAIVER("bounded: k->finalizing_count <= ASX_MAX_REGIONS");
-        asx_region_slot *r = &k->regions[k->finalizing[i]];
-        asx_cleanup_fn fn = NULL;
-        asx_cleanup_poll_fn poll = NULL;
-        void *data = NULL;
-        asx_budget budget;
-        asx_task_id tid;
-        asx_status st;
-        asx_time now;
-
-        if (!r->alive || r->poisoned || r->state != ASX_REGION_FINALIZING) continue;
-        if (r->finalizer.active) continue;
-        if (asx_cleanup_take(&r->cleanup, &fn, &poll, &data) != ASX_OK) continue;
-
-        /* finalizer_budget().with_deadline(now + FINALIZER_TIME_BUDGET_NANOS)
-         * (state.rs:8878-8881): the poll quota, priority 128, the deadline. */
-        now = asx_cancel_now_internal(k);
-        budget = asx_budget_from_polls(finalizer_poll_budget_of(k));
-        budget.deadline = finalizer_time_budget_ns_of(k) > UINT64_MAX - now
-                              ? UINT64_MAX
-                              : now + finalizer_time_budget_ns_of(k);
-        r->finalizer.active = 1;
-        r->finalizer.sync = fn != NULL;
-        if (fn != NULL) {
-            r->finalizer.run.fn = fn;
-        } else {
-            r->finalizer.run.poll = poll;
-        }
-        r->finalizer.data = data;
-        r->finalizer.polls = 0u;
-        r->finalizer.poll_budget = finalizer_poll_budget_of(k);
-        r->finalizer.deadline = budget.deadline;
-        r->finalizer.exhausted = 0;
-        st = asx_task_spawn_finalizer_internal(asx_region_handle_for_slot(k, k->finalizing[i]),
-                                               asx_finalizer_task_poll, r, &budget, &tid);
-        if (st != ASX_OK) {
-            /* Rust keeps the barrier and re-queues the finalizer when its
-             * task cannot be created (state.rs:8629-8645): it is spawned by
-             * a later step. It was just taken, so the stack has room. */
-            asx_cleanup_handle h;
-            r->finalizer.active = 0;
-            st = fn != NULL ? asx_cleanup_push(&r->cleanup, fn, data, &h)
-                            : asx_cleanup_push_async(&r->cleanup, poll, data, &h);
-            (void)st;
-            continue;
-        }
-        r->finalizer.task_slot = (uint32_t)asx_handle_slot(tid);
-        admitted++;
+        admitted += asx_region_admit_finalizer_slot_internal(k, k->finalizing[i]);
     }
     return admitted;
+}
+
+void asx_region_fill_finalization_report_internal(asx_region_id region, const asx_region_slot *r,
+                                                  asx_finalization_report *out) {
+    const asx_kernel *k = asx_kernel_of(region);
+    uint32_t i;
+    uint32_t unresolved = 0u;
+    uint32_t pending;
+
+    memset(out, 0, sizeof(*out));
+    out->region_state = r->state;
+    out->poisoned = r->poisoned;
+    out->has_shutdown_ceiling = r->has_shutdown_budget;
+    out->finalizers_completed = r->finalization.finalizers_completed;
+    out->finalizers_exhausted = r->finalization.finalizers_exhausted;
+    out->finalizers_denied_slot = r->finalization.finalizers_denied_slot;
+    out->polls_charged = r->finalization.polls_charged;
+    pending = asx_cleanup_pending(&r->cleanup) + (r->finalizer.active ? 1u : 0u);
+    out->finalizers_pending = pending;
+    out->last_status = r->finalization.last_status;
+    out->disposition = r->finalization.disposition;
+
+    if (k != NULL) {
+        for (i = 0; i < k->obligation_count; i++) {
+            ASX_CHECKPOINT_WAIVER("bounded: k->obligation_count <= MAX_OBLIGATIONS");
+            if (!k->obligations[i].alive) continue;
+            if (k->obligations[i].region != region) continue;
+            if (k->obligations[i].state == ASX_OBLIGATION_RESERVED) unresolved++;
+        }
+    }
+    out->unresolved_obligations = unresolved;
+
+    if (r->has_close_outcome) {
+        out->has_close_outcome = 1;
+        out->close_outcome = r->close_outcome;
+    } else if (r->state == ASX_REGION_CLOSED) {
+        out->has_close_outcome = 1;
+        out->close_outcome = r->cancel_requested ? asx_outcome_cancelled(&r->cancel_reason)
+                                                 : asx_outcome_make(ASX_OUTCOME_OK);
+    }
+
+    if (out->disposition == ASX_FINALIZE_NONE) {
+        if (r->poisoned && (pending > 0u || unresolved > 0u)) {
+            out->disposition = ASX_FINALIZE_POISONED;
+            if (out->last_status == ASX_OK) out->last_status = ASX_E_REGION_POISONED;
+        } else if (pending > 0u) {
+            out->disposition = ASX_FINALIZE_PENDING;
+        } else if (unresolved > 0u && r->state != ASX_REGION_OPEN) {
+            out->disposition = ASX_FINALIZE_UNRESOLVED_OBLIGATIONS;
+        } else if (r->state == ASX_REGION_CLOSED) {
+            out->disposition = ASX_FINALIZE_COMPLETE;
+        }
+    }
+}
+
+asx_status asx_region_get_finalization_report(asx_region_id region, asx_finalization_report *out) {
+    asx_region_slot *r;
+    asx_status st;
+
+    if (out == NULL) return ASX_E_INVALID_ARGUMENT;
+    st = asx_region_slot_lookup(region, &r);
+    if (st != ASX_OK) return st;
+    asx_region_fill_finalization_report_internal(region, r, out);
+    return ASX_OK;
 }
 
 asx_status asx_region_defer_async(asx_region_id region, asx_task_poll_fn poll_fn, void *user_data) {

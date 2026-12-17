@@ -1182,7 +1182,7 @@ static asx_status sched_poll_slot(asx_kernel *k, uint32_t i, asx_region_slot *rs
          * scheduler continues draining existing tasks. A cancelled
          * task's outcome is CANCELLED, not a fault: its error (often
          * ASX_E_CANCELLED itself) is how it acknowledged the cancel. */
-        if (!was_cancelled) {
+        if (!was_cancelled && !t->finalizer) {
             asx_status fc_ = asx_region_contain_fault(task_region, poll_result);
             if (fc_ != ASX_OK && asx_containment_policy_active() != ASX_CONTAIN_POISON_REGION) {
                 return fc_;
@@ -1960,6 +1960,11 @@ static asx_status sched_run(asx_region_id region, asx_budget *budget, int advanc
         sched_compute_scope(region);
         sched_poll_io_nonblocking();
         (void)sched_drain_wakers(k);
+        /* Admit ready finalizers in any finalizing region of this subtree
+         * before building the round's sweep (matches Rust schedule_async_finalizers,
+         * LR:4513, so a parent/supervisor parked on asx_region_close_poll does not
+         * starve its child region's finalizers). */
+        (void)asx_region_admit_finalizers_subtree_internal(k, region);
         /* Due timers and budget deadlines fire at the start of a round, before any
          * task polls, as in a lab step; run-until-idle fires none with nothing runnable. */
         if (advance_clock || sched_any_runnable(k)) {
@@ -2060,8 +2065,12 @@ static asx_status sched_run(asx_region_id region, asx_budget *budget, int advanc
         sweep_timed_reset(); /* the round's timed lane is spent */
         g_sweep_walking = NULL;
 
-        /* No active tasks left: quiescent, unless a finalizer was just spawned */
-        if (active == 0 && asx_region_admit_finalizers_internal(k) > 0u) continue;
+        /* Admit any newly finalizing region's next finalizer before declaring
+         * quiescence or idling while a parent/supervisor waits on child close. */
+        if ((active == 0 || progress == 0u) &&
+            asx_region_admit_finalizers_subtree_internal(k, region) > 0u) {
+            continue;
+        }
         if (active == 0) {
             sched_emit(ASX_SCHED_EVENT_QUIESCENT, ASX_INVALID_ID, round);
             asx_trace_emit_internal(k, ASX_TRACE_SCHED_QUIESCENT, ASX_INVALID_ID, round);

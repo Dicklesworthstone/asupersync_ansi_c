@@ -902,6 +902,8 @@ static asx_status region_open_with_parent(asx_kernel *k, asx_region_id parent,
     memset(&k->regions[idx].lab_principal, 0, sizeof(k->regions[idx].lab_principal));
     k->regions[idx].lab_pending_admissions = 0;
     memset(&k->regions[idx].finalizer, 0, sizeof(k->regions[idx].finalizer));
+    memset(&k->regions[idx].finalization, 0, sizeof(k->regions[idx].finalization));
+    k->regions[idx].finalization.last_status = ASX_OK;
     k->regions[idx].capture_used = 0;
     k->regions[idx].has_close_outcome = 0;
     k->regions[idx].close_outcome = asx_outcome_make(ASX_OUTCOME_OK);

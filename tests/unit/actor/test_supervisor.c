@@ -89,6 +89,10 @@ typedef struct {
     /* The cleanup budget a blocking body read when it saw its cancel. */
     asx_budget cleanup;
     int has_cleanup;
+    /* Optional async finalizer registered on each started generation's region. */
+    asx_task_poll_fn finalizer_poll;
+    void *finalizer_ud;
+    asx_region_id last_region;
 } behaviour;
 
 typedef struct {
@@ -157,7 +161,11 @@ static asx_status start_child(void *user_data, const asx_supervisor_generation *
     b->started++;
     b->last_number = gen->number;
     b->task = gen->task;
+    b->last_region = gen->region;
     b->order = ++g_order;
+    if (b->finalizer_poll != NULL) {
+        MUST_OK(asx_region_defer_async(gen->region, b->finalizer_poll, b->finalizer_ud));
+    }
     if (b->fail_start || g_n_bodies >= 128u) return ASX_E_INVALID_STATE;
     g_bodies[g_n_bodies].b = b;
     g_bodies[g_n_bodies].number = gen->number;
@@ -1124,6 +1132,69 @@ static void test_a_childs_shutdown_budget_bounds_its_drained_generation(void) {
            "a looser quota changes nothing and a higher priority wins (combine takes the max)");
 }
 
+typedef struct {
+    uint32_t polls;
+    uint32_t polls_to_finish;
+} sup_finalizer_probe;
+
+static asx_status sup_finalizer_probe_poll(void *ud, asx_task_id self) {
+    sup_finalizer_probe *p = (sup_finalizer_probe *)ud;
+    (void)self;
+    p->polls++;
+    return p->polls < p->polls_to_finish ? ASX_E_PENDING : ASX_OK;
+}
+
+static void test_a_childs_shutdown_budget_bounds_its_finalizers(void) {
+    owner o;
+    behaviour capped;
+    behaviour free_run;
+    sup_finalizer_probe capped_fin;
+    sup_finalizer_probe free_fin;
+    asx_finalization_report capped_rep;
+    asx_finalization_report free_rep;
+    NEEDS_CHILD_REGIONS(2);
+    setup();
+    memset(&capped, 0, sizeof(capped));
+    memset(&free_run, 0, sizeof(free_run));
+    memset(&capped_fin, 0, sizeof(capped_fin));
+    memset(&free_fin, 0, sizeof(free_fin));
+    capped.block = 1;
+    free_run.block = 1;
+    capped_fin.polls_to_finish = 10u;
+    free_fin.polls_to_finish = 6u;
+    capped.finalizer_poll = sup_finalizer_probe_poll;
+    capped.finalizer_ud = &capped_fin;
+    free_run.finalizer_poll = sup_finalizer_probe_poll;
+    free_run.finalizer_ud = &free_fin;
+    owner_init(&o, 1);
+    o.abort_after = 12;
+    add_child(&o, "capped_fin", ASX_CHILD_PERMANENT, &capped);
+    add_child(&o, "free_fin", ASX_CHILD_PERMANENT, &free_run);
+    o.specs[0].shutdown_budget = asx_budget_new();
+    o.specs[0].shutdown_budget.poll_quota = 3u;
+    run_owner(&o);
+    ASSERT(o.joined, "supervisor drained both children with finalizers");
+    ASSERT(capped_fin.polls == 3u,
+           "capped child's finalizer stopped at its 3-poll shutdown ceiling");
+    ASSERT(free_fin.polls == 6u, "uncapped child's finalizer ran to completion");
+    ASSERT(asx_region_get_finalization_report(capped.last_region, &capped_rep) == ASX_OK,
+           "capped region finalization report readable");
+    ASSERT(capped_rep.region_state == ASX_REGION_CLOSED, "capped generation region closed");
+    ASSERT(capped_rep.disposition == ASX_FINALIZE_CEILING_EXHAUSTED,
+           "capped generation recorded ceiling exhaustion");
+    ASSERT(capped_rep.finalizers_exhausted == 1u && capped_rep.polls_charged == 3u &&
+               capped_rep.last_status == ASX_E_POLL_BUDGET_EXHAUSTED,
+           "exact polls, exhaustion count, and poll-budget status recorded");
+    ASSERT(capped_rep.has_close_outcome &&
+               capped_rep.close_outcome.severity == ASX_OUTCOME_CANCELLED,
+           "outcome lattice join preserves CANCELLED over ERR without panicking");
+    ASSERT(asx_region_get_finalization_report(free_run.last_region, &free_rep) == ASX_OK,
+           "free region finalization report readable");
+    ASSERT(free_rep.region_state == ASX_REGION_CLOSED &&
+               free_rep.disposition == ASX_FINALIZE_COMPLETE && free_rep.finalizers_completed == 1u,
+           "uncapped generation finalizer completed cleanly");
+}
+
 static void test_a_panic_in_the_body_is_caught(void) {
     owner o;
     behaviour b;
@@ -1315,6 +1386,7 @@ int main(void) {
 
     RUN(test_abort_drains_without_restarting);
     RUN(test_a_childs_shutdown_budget_bounds_its_drained_generation);
+    RUN(test_a_childs_shutdown_budget_bounds_its_finalizers);
     RUN(test_a_panic_in_the_body_is_caught);
     RUN(test_a_failing_start_function_is_a_panic);
     RUN(test_restart_without_its_dependency_fails);

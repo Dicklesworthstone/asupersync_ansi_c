@@ -3022,6 +3022,475 @@ TEST(body_close_closed_exception_emits_receipts_without_reopening_or_rerunning) 
     }
 }
 
+/* -------------------------------------------------------------------
+ * GH #6 / bd-9kll.3.24 follow-up: bounded region shutdown ceiling on
+ * finalizers, task-slot denial disposition, poisoned-region explicit
+ * irrecoverable close, and parallel runner finalizer parity/reporting.
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    int mark;
+    int ran;
+} gh6_sync_mark_ctx;
+
+static void gh6_sync_mark(void *ud) {
+    gh6_sync_mark_ctx *ctx = (gh6_sync_mark_ctx *)ud;
+    ctx->ran++;
+    async_event(ctx->mark);
+}
+
+typedef struct {
+    int id;
+    int polls;
+    asx_time advance_to;
+} gh6_clock_advancing_fin;
+
+static asx_status gh6_clock_advancing_fin_poll(void *ud, asx_task_id self) {
+    gh6_clock_advancing_fin *ctx = (gh6_clock_advancing_fin *)ud;
+    (void)self;
+    ctx->polls++;
+    async_event(ctx->id * 10);
+    /* Advance virtual time to or past the shutdown ceiling during poll and
+     * still return ASX_OK: BudgetedFinalizer post-poll recheck must fail it
+     * with ASX_E_TIMED_OUT (Rust record/finalizer.rs:514-517). */
+    asx_runtime_virtual_advance(test_runtime(), ctx->advance_to);
+    return ASX_OK;
+}
+
+static asx_status gh6_parked_filler_poll(void *ud, asx_task_id self) {
+    asx_checkpoint_result cr;
+    (void)ud;
+    if (asx_checkpoint(self, &cr) == ASX_OK && cr.cancelled) { return ASX_E_CANCELLED; }
+    if (asx_task_park(self) != ASX_OK) return ASX_E_INVALID_STATE;
+    return ASX_E_PENDING;
+}
+
+TEST(gh6_ordinary_exhausted_deadline_and_slot_denied_finalizers) {
+    asx_region_id rid;
+    asx_region_id filler;
+    asx_region_state rs;
+    asx_task_id holder_tid;
+    obligation_holder_ctx holder;
+    asx_budget budget;
+    asx_budget ceiling;
+    asx_cancel_reason reason;
+    asx_finalization_report rep;
+    asx_outcome out;
+    async_fin f1;
+    async_fin f3;
+    async_fin f_low;
+    async_fin f_hog;
+    gh6_sync_mark_ctx sync_ctx;
+    gh6_clock_advancing_fin clock_fin;
+    uint32_t i;
+
+    /* 1. Ordinary mixed sync+async LIFO finalizers after a live task commits its obligation. */
+    asx_runtime_reset(test_runtime());
+    g_async_event_n = 0;
+    memset(&f1, 0, sizeof(f1));
+    memset(&f3, 0, sizeof(f3));
+    memset(&sync_ctx, 0, sizeof(sync_ctx));
+    f1.id = 1;
+    f1.polls_to_finish = 2;
+    f3.id = 3;
+    f3.polls_to_finish = 2;
+    sync_ctx.mark = 2;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    obligation_holder_init(&holder, rid, HOLDER_COMMITS, 0);
+    ASSERT_EQ(asx_task_spawn(rid, poll_obligation_holder, &holder, &holder_tid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f1), ASX_OK);
+    ASSERT_EQ(asx_region_defer_sync(rid, gh6_sync_mark, &sync_ctx), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f3), ASX_OK);
+    budget = asx_budget_from_polls(8u);
+    ASSERT_EQ(asx_scheduler_run(rid, &budget), ASX_E_WOULD_BLOCK);
+    ASSERT_EQ(holder.reserve_status, ASX_OK);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.unresolved_obligations, 1u);
+    ASSERT_EQ(rep.finalizers_pending, 3u);
+    holder.release = 1;
+    ASSERT_EQ(asx_task_wake(holder_tid), ASX_OK);
+    budget = asx_budget_from_polls(8u);
+    ASSERT_EQ(asx_scheduler_run(rid, &budget), ASX_OK);
+    ASSERT_EQ(holder.settle_status, ASX_OK);
+    budget = asx_budget_infinite();
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_OK);
+    ASSERT_EQ(g_async_event_n, 5);
+    ASSERT_EQ(g_async_events[0], 30);
+    ASSERT_EQ(g_async_events[1], 31);
+    ASSERT_EQ(g_async_events[2], 2);
+    ASSERT_EQ(g_async_events[3], 10);
+    ASSERT_EQ(g_async_events[4], 11);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.region_state, ASX_REGION_CLOSED);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_COMPLETE);
+    ASSERT_EQ(rep.finalizers_completed, 3u);
+    ASSERT_EQ(rep.finalizers_exhausted, 0u);
+    ASSERT_EQ(rep.finalizers_denied_slot, 0u);
+    ASSERT_EQ(rep.finalizers_pending, 0u);
+    ASSERT_EQ(rep.polls_charged, 5u);
+    ASSERT_EQ(rep.unresolved_obligations, 0u);
+    ASSERT_EQ(rep.has_close_outcome, 1);
+    ASSERT_EQ(rep.close_outcome.severity, ASX_OUTCOME_OK);
+
+    /* 2. Region shutdown poll ceiling enforces even under default BOUNDED_LOG,
+     * preserving LIFO order for subsequent finalizers and recording ERR outcome. */
+    ASSERT_EQ(init_with_finalizer_budget(100u, ASX_FINALIZER_BOUNDED_LOG), ASX_OK);
+    g_async_event_n = 0;
+    memset(&f_low, 0, sizeof(f_low));
+    memset(&f_hog, 0, sizeof(f_hog));
+    f_low.id = 1;
+    f_low.polls_to_finish = 1;
+    f_hog.id = 2;
+    f_hog.polls_to_finish = 10;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_low), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_hog), ASX_OK);
+    memset(&reason, 0, sizeof(reason));
+    reason.kind = ASX_CANCEL_USER;
+    ceiling = asx_budget_from_polls(3u);
+    ASSERT_EQ(asx_region_cancel_with_budget(rid, &reason, &ceiling), ASX_OK);
+    budget = asx_budget_infinite();
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_OK);
+    ASSERT_EQ(f_hog.polls, 3);
+    ASSERT_EQ(f_low.polls, 1);
+    ASSERT_EQ(g_async_event_n, 3);
+    ASSERT_EQ(g_async_events[0], 20); /* f_hog started first (LIFO) and stopped at 3 polls */
+    ASSERT_EQ(g_async_events[1], 10); /* f_low ran after f_hog retired */
+    ASSERT_EQ(g_async_events[2], 11);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.region_state, ASX_REGION_CLOSED);
+    ASSERT_EQ(rep.has_shutdown_ceiling, 1);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_CEILING_EXHAUSTED);
+    ASSERT_EQ(rep.finalizers_completed, 1u);
+    ASSERT_EQ(rep.finalizers_exhausted, 1u);
+    ASSERT_EQ(rep.polls_charged, 4u);
+    ASSERT_EQ(rep.unresolved_obligations, 0u);
+    ASSERT_EQ(asx_region_get_close_outcome(rid, &out), ASX_OK);
+    ASSERT_EQ(out.severity, ASX_OUTCOME_ERR);
+
+    /* 3. Region shutdown deadline precedence (post-poll recheck catches deadline
+     * even when poll quota is generous and finalizer returns ASX_OK). */
+    asx_runtime_reset(test_runtime());
+    g_async_event_n = 0;
+    memset(&clock_fin, 0, sizeof(clock_fin));
+    clock_fin.id = 4;
+    clock_fin.advance_to = 500u;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, gh6_clock_advancing_fin_poll, &clock_fin), ASX_OK);
+    memset(&reason, 0, sizeof(reason));
+    reason.kind = ASX_CANCEL_TIMEOUT;
+    ceiling = asx_budget_from_polls(50u);
+    ceiling.deadline = 500u;
+    ASSERT_EQ(asx_region_cancel_with_budget(rid, &reason, &ceiling), ASX_OK);
+    budget = asx_budget_infinite();
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_OK);
+    ASSERT_EQ(clock_fin.polls, 1);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.region_state, ASX_REGION_CLOSED);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_CEILING_EXHAUSTED);
+    ASSERT_EQ(rep.last_status, ASX_E_TIMED_OUT);
+    ASSERT_EQ(rep.finalizers_exhausted, 1u);
+    ASSERT_EQ(rep.finalizers_completed, 0u);
+    ASSERT_EQ(rep.polls_charged, 1u);
+    ASSERT_EQ(asx_region_get_close_outcome(rid, &out), ASX_OK);
+    ASSERT_EQ(out.severity, ASX_OUTCOME_ERR);
+
+    /* 4. Finalizer denied a task slot: explicit ASX_E_RESOURCE_EXHAUSTED,
+     * LIFO stack preserved (top async finalizer + lower sync finalizer both
+     * wait intact), then both run in LIFO order once a task slot is freed. */
+    asx_runtime_reset(test_runtime());
+    g_async_event_n = 0;
+    memset(&f1, 0, sizeof(f1));
+    memset(&sync_ctx, 0, sizeof(sync_ctx));
+    f1.id = 1;
+    f1.polls_to_finish = 1;
+    sync_ctx.mark = 2;
+    ASSERT_EQ(asx_region_open(test_runtime(), &filler), ASX_OK);
+    for (i = 0u; i < ASX_MAX_TASKS; i++) {
+        asx_task_id ftid;
+        ASSERT_EQ(asx_task_spawn(filler, gh6_parked_filler_poll, NULL, &ftid), ASX_OK);
+    }
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    /* Register sync first, async second so top-of-stack async hits slot denial first. */
+    ASSERT_EQ(asx_region_defer_sync(rid, gh6_sync_mark, &sync_ctx), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f1), ASX_OK);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_E_RESOURCE_EXHAUSTED);
+    ASSERT_EQ(asx_region_get_state(rid, &rs), ASX_OK);
+    ASSERT_EQ(rs, ASX_REGION_FINALIZING);
+    ASSERT_EQ(asx_quiescence_check(rid), ASX_E_QUIESCENCE_NOT_REACHED);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_SLOT_DENIED);
+    ASSERT_EQ(rep.last_status, ASX_E_RESOURCE_EXHAUSTED);
+    ASSERT_TRUE(rep.finalizers_denied_slot >= 1u);
+    ASSERT_EQ(rep.finalizers_pending, 2u);
+    ASSERT_EQ(rep.unresolved_obligations, 0u);
+    ASSERT_EQ(sync_ctx.ran, 0);
+    ASSERT_EQ(f1.polls, 0);
+
+    /* Free task slots by draining filler, then re-enter close on rid. */
+    budget = asx_budget_from_polls(ASX_MAX_TASKS * 4u);
+    ASSERT_EQ(asx_region_drain(filler, &budget), ASX_OK);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_OK);
+    ASSERT_EQ(asx_region_get_state(rid, &rs), ASX_OK);
+    ASSERT_EQ(rs, ASX_REGION_CLOSED);
+    ASSERT_EQ(asx_quiescence_check(rid), ASX_OK);
+    ASSERT_EQ(g_async_event_n, 3);
+    ASSERT_EQ(g_async_events[0], 10); /* async finalizer ran first (top of LIFO stack) */
+    ASSERT_EQ(g_async_events[1], 11);
+    ASSERT_EQ(g_async_events[2], 2); /* sync finalizer ran second (bottom of LIFO stack) */
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_COMPLETE);
+    ASSERT_EQ(rep.finalizers_completed, 2u);
+    ASSERT_TRUE(rep.finalizers_denied_slot >= 1u);
+    ASSERT_EQ(rep.finalizers_pending, 0u);
+    ASSERT_EQ(rep.unresolved_obligations, 0u);
+}
+
+TEST(gh6_poisoned_region_before_cleanup_refuses_silent_closure) {
+    asx_region_id rid;
+    asx_task_id worker;
+    asx_task_id holder_tid;
+    asx_obligation_id ob;
+    asx_task_state ts;
+    asx_region_state rs;
+    asx_budget budget;
+    asx_finalization_report rep;
+    async_fin f_async;
+    gh6_sync_mark_ctx sync_ctx;
+
+    /* 1. Poisoned region with live worker + pending async/sync finalizers:
+     * worker finishes cleanly, cleanup refuses to start, and drain/wait_closed
+     * explicitly report irrecoverable ASX_E_REGION_POISONED without closing. */
+    asx_runtime_reset(test_runtime());
+    g_async_event_n = 0;
+    memset(&f_async, 0, sizeof(f_async));
+    memset(&sync_ctx, 0, sizeof(sync_ctx));
+    f_async.id = 1;
+    f_async.polls_to_finish = 1;
+    sync_ctx.mark = 2;
+
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(rid, poll_checkpoint_then_complete, NULL, &worker), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_async), ASX_OK);
+    ASSERT_EQ(asx_region_defer_sync(rid, gh6_sync_mark, &sync_ctx), ASX_OK);
+
+    /* Poison the region BEFORE cleanup begins. */
+    ASSERT_EQ(asx_region_poison(rid), ASX_OK);
+
+    /* Drive bounded progress: live worker completes, cleanup cannot start,
+     * and drain returns explicit ASX_E_REGION_POISONED (never ASX_OK!). */
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_E_REGION_POISONED);
+    ASSERT_EQ(asx_task_get_state(worker, &ts), ASX_OK);
+    ASSERT_EQ(ts, ASX_TASK_COMPLETED);
+    ASSERT_EQ(asx_region_get_state(rid, &rs), ASX_OK);
+    ASSERT_EQ(rs, ASX_REGION_FINALIZING);
+    ASSERT_EQ(asx_quiescence_check(rid), ASX_E_QUIESCENCE_NOT_REACHED);
+    ASSERT_EQ(sync_ctx.ran, 0);
+    ASSERT_EQ(f_async.polls, 0);
+
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.region_state, ASX_REGION_FINALIZING);
+    ASSERT_EQ(rep.poisoned, 1);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_POISONED);
+    ASSERT_EQ(rep.last_status, ASX_E_REGION_POISONED);
+    ASSERT_EQ(rep.finalizers_pending, 2u);
+    ASSERT_EQ(rep.unresolved_obligations, 0u);
+
+    /* Re-entering drain and wait_closed must consistently report explicit
+     * irrecoverable ASX_E_REGION_POISONED without silently closing. */
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_E_REGION_POISONED);
+    ASSERT_EQ(asx_region_wait_closed(rid, &budget), ASX_E_REGION_POISONED);
+    ASSERT_EQ(asx_region_get_state(rid, &rs), ASX_OK);
+    ASSERT_EQ(rs, ASX_REGION_FINALIZING);
+    ASSERT_EQ(asx_quiescence_check(rid), ASX_E_QUIESCENCE_NOT_REACHED);
+
+    /* 2. Poisoned region with a live obligation holder reports unresolved_obligations
+     * explicitly in its finalization report without claiming quiescence. */
+    asx_runtime_reset(test_runtime());
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(rid, poll_pending, NULL, &holder_tid), ASX_OK);
+    ASSERT_EQ(asx_obligation_reserve_ex(rid, ASX_OBLIGATION_KIND_GENERIC, holder_tid, &ob), ASX_OK);
+    ASSERT_EQ(asx_region_poison(rid), ASX_OK);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &rep), ASX_OK);
+    ASSERT_EQ(rep.poisoned, 1);
+    ASSERT_EQ(rep.disposition, ASX_FINALIZE_POISONED);
+    ASSERT_EQ(rep.unresolved_obligations, 1u);
+    ASSERT_EQ(asx_quiescence_check(rid), ASX_E_QUIESCENCE_NOT_REACHED);
+}
+
+TEST(gh6_parallel_run_finalizers_ceiling_and_observable_shutdown_report) {
+    asx_parallel_config pcfg;
+    asx_region_id rid;
+    asx_region_state rs;
+    asx_task_id tid;
+    asx_task_id holder_tid;
+    obligation_holder_ctx holder;
+    asx_budget budget;
+    asx_budget ceiling;
+    asx_cancel_reason reason;
+    asx_finalization_report sweep_rep;
+    asx_finalization_report par_rep;
+    asx_finalization_report post_rep;
+    async_fin f_low;
+    async_fin f_hog;
+    gh6_sync_mark_ctx sync_ctx;
+    int sweep_events[16];
+    int sweep_n;
+    uint32_t workers[2];
+    uint32_t w;
+
+    workers[0] = 1u;
+    workers[1] = 4u;
+
+    /* 1. Open region with deferred finalizer + live obligation holder: asx_parallel_run
+     * makes the remaining pending finalizer and unresolved obligation immediately
+     * observable via asx_parallel_get_shutdown_report(), then closes cleanly once
+     * the holder releases and close begins. */
+    asx_runtime_reset(test_runtime());
+    asx_parallel_reset();
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.worker_count = 2u;
+    pcfg.fairness = ASX_FAIRNESS_PRIORITY;
+    ASSERT_EQ(asx_parallel_init(&pcfg), ASX_OK);
+    memset(&sync_ctx, 0, sizeof(sync_ctx));
+    sync_ctx.mark = 9;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    obligation_holder_init(&holder, rid, HOLDER_COMMITS, 0);
+    ASSERT_EQ(asx_task_spawn(rid, poll_obligation_holder, &holder, &holder_tid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_sync(rid, gh6_sync_mark, &sync_ctx), ASX_OK);
+    ASSERT_EQ(asx_task_spawn(rid, poll_complete, NULL, &tid), ASX_OK);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_parallel_run(rid, &budget), ASX_E_WOULD_BLOCK);
+    ASSERT_EQ(asx_parallel_get_shutdown_report(&post_rep), ASX_OK);
+    ASSERT_EQ(post_rep.region_state, ASX_REGION_OPEN);
+    ASSERT_EQ(post_rep.disposition, ASX_FINALIZE_PENDING);
+    ASSERT_EQ(post_rep.finalizers_pending, 1u);
+    ASSERT_EQ(post_rep.unresolved_obligations, 1u);
+    ASSERT_EQ(sync_ctx.ran, 0);
+
+    /* Release the obligation holder, close the region, and finish via parallel run. */
+    holder.release = 1;
+    ASSERT_EQ(asx_task_wake(holder_tid), ASX_OK);
+    ASSERT_EQ(asx_region_close(rid), ASX_OK);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_parallel_run(rid, &budget), ASX_OK);
+    ASSERT_EQ(asx_parallel_get_shutdown_report(&post_rep), ASX_OK);
+    ASSERT_EQ(post_rep.region_state, ASX_REGION_CLOSED);
+    ASSERT_EQ(post_rep.disposition, ASX_FINALIZE_COMPLETE);
+    ASSERT_EQ(post_rep.finalizers_completed, 1u);
+    ASSERT_EQ(post_rep.finalizers_pending, 0u);
+    ASSERT_EQ(post_rep.unresolved_obligations, 0u);
+    ASSERT_EQ(sync_ctx.ran, 1);
+
+    /* 2. Sweep vs Parallel parity on LIFO finalizers + region shutdown ceiling. */
+    ASSERT_EQ(init_with_finalizer_budget(100u, ASX_FINALIZER_BOUNDED_LOG), ASX_OK);
+    g_async_event_n = 0;
+    memset(&f_low, 0, sizeof(f_low));
+    memset(&f_hog, 0, sizeof(f_hog));
+    f_low.id = 1;
+    f_low.polls_to_finish = 1;
+    f_hog.id = 2;
+    f_hog.polls_to_finish = 8;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_low), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_hog), ASX_OK);
+    memset(&reason, 0, sizeof(reason));
+    reason.kind = ASX_CANCEL_USER;
+    ceiling = asx_budget_from_polls(2u);
+    ASSERT_EQ(asx_region_cancel_with_budget(rid, &reason, &ceiling), ASX_OK);
+    budget = asx_budget_infinite();
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_OK);
+    ASSERT_EQ(asx_region_get_finalization_report(rid, &sweep_rep), ASX_OK);
+    sweep_n = g_async_event_n;
+    memcpy(sweep_events, g_async_events, sizeof(sweep_events));
+
+    for (w = 0u; w < 2u; w++) {
+        ASSERT_EQ(init_with_finalizer_budget(100u, ASX_FINALIZER_BOUNDED_LOG), ASX_OK);
+        asx_parallel_reset();
+        memset(&pcfg, 0, sizeof(pcfg));
+        pcfg.worker_count = workers[w];
+        pcfg.fairness = ASX_FAIRNESS_PRIORITY;
+        ASSERT_EQ(asx_parallel_init(&pcfg), ASX_OK);
+        g_async_event_n = 0;
+        memset(&f_low, 0, sizeof(f_low));
+        memset(&f_hog, 0, sizeof(f_hog));
+        f_low.id = 1;
+        f_low.polls_to_finish = 1;
+        f_hog.id = 2;
+        f_hog.polls_to_finish = 8;
+        ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+        ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_low), ASX_OK);
+        ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_hog), ASX_OK);
+        ASSERT_EQ(asx_region_cancel_with_budget(rid, &reason, &ceiling), ASX_OK);
+        budget = asx_budget_from_polls(64u);
+        ASSERT_EQ(asx_parallel_run(rid, &budget), ASX_OK);
+        ASSERT_EQ(asx_parallel_get_shutdown_report(&par_rep), ASX_OK);
+        ASSERT_EQ(par_rep.region_state, ASX_REGION_CLOSED);
+        ASSERT_EQ(par_rep.disposition, sweep_rep.disposition);
+        ASSERT_EQ(par_rep.finalizers_completed, sweep_rep.finalizers_completed);
+        ASSERT_EQ(par_rep.finalizers_exhausted, sweep_rep.finalizers_exhausted);
+        ASSERT_EQ(par_rep.polls_charged, sweep_rep.polls_charged);
+        ASSERT_EQ(par_rep.close_outcome.severity, sweep_rep.close_outcome.severity);
+        ASSERT_EQ(g_async_event_n, sweep_n);
+        ASSERT_EQ(memcmp(g_async_events, sweep_events, (size_t)sweep_n * sizeof(int)), 0);
+    }
+
+    /* 3. Poisoned finalizing region under asx_parallel_run returns explicit
+     * ASX_E_REGION_POISONED and populates the observable shutdown report. */
+    asx_runtime_reset(test_runtime());
+    asx_parallel_reset();
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.worker_count = 2u;
+    pcfg.fairness = ASX_FAIRNESS_PRIORITY;
+    ASSERT_EQ(asx_parallel_init(&pcfg), ASX_OK);
+    memset(&f_low, 0, sizeof(f_low));
+    f_low.id = 1;
+    f_low.polls_to_finish = 1;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_low), ASX_OK);
+    ASSERT_EQ(asx_region_close(rid), ASX_OK);
+    ASSERT_EQ(asx_region_poison(rid), ASX_OK);
+    /* Advance into FINALIZING then drive parallel runner. */
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_region_drain(rid, &budget), ASX_E_REGION_POISONED);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_parallel_run(rid, &budget), ASX_E_REGION_POISONED);
+    ASSERT_EQ(asx_parallel_get_shutdown_report(&par_rep), ASX_OK);
+    ASSERT_EQ(par_rep.region_state, ASX_REGION_FINALIZING);
+    ASSERT_EQ(par_rep.disposition, ASX_FINALIZE_POISONED);
+    ASSERT_EQ(par_rep.finalizers_pending, 1u);
+    ASSERT_EQ(asx_region_get_state(rid, &rs), ASX_OK);
+    ASSERT_EQ(rs, ASX_REGION_FINALIZING);
+
+    /* 4. Separate C-only hard-limit policy (ASX_FINALIZER_BOUNDED_PANIC) under
+     * asx_parallel_run retires the finalizer PANICKED at its config poll budget. */
+    ASSERT_EQ(init_with_finalizer_budget(2u, ASX_FINALIZER_BOUNDED_PANIC), ASX_OK);
+    asx_parallel_reset();
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.worker_count = 2u;
+    pcfg.fairness = ASX_FAIRNESS_PRIORITY;
+    ASSERT_EQ(asx_parallel_init(&pcfg), ASX_OK);
+    memset(&f_hog, 0, sizeof(f_hog));
+    f_hog.id = 7;
+    f_hog.polls_to_finish = 9;
+    ASSERT_EQ(asx_region_open(test_runtime(), &rid), ASX_OK);
+    ASSERT_EQ(asx_region_defer_async(rid, async_fin_poll, &f_hog), ASX_OK);
+    ASSERT_EQ(asx_region_close(rid), ASX_OK);
+    budget = asx_budget_from_polls(32u);
+    ASSERT_EQ(asx_parallel_run(rid, &budget), ASX_OK);
+    ASSERT_EQ(f_hog.polls, 2);
+    ASSERT_EQ(asx_parallel_get_shutdown_report(&par_rep), ASX_OK);
+    ASSERT_EQ(par_rep.region_state, ASX_REGION_CLOSED);
+    ASSERT_EQ(par_rep.disposition, ASX_FINALIZE_CEILING_EXHAUSTED);
+    ASSERT_EQ(par_rep.finalizers_exhausted, 1u);
+    ASSERT_EQ(par_rep.close_outcome.severity, ASX_OUTCOME_PANICKED);
+    asx_parallel_reset();
+}
+
 int main(void) {
     RUN_TEST(body_close_closed_exception_emits_receipts_without_reopening_or_rerunning);
     RUN_TEST(body_close_ok_preserves_child_value_and_outcome_without_cancel);
@@ -3175,6 +3644,12 @@ int main(void) {
     RUN_TEST(drain_already_closed_is_idempotent);
     asx_runtime_reset(test_runtime());
     RUN_TEST(drain_full_lifecycle_tasks_obligations_cleanup);
+    asx_runtime_reset(test_runtime());
+    RUN_TEST(gh6_ordinary_exhausted_deadline_and_slot_denied_finalizers);
+    asx_runtime_reset(test_runtime());
+    RUN_TEST(gh6_poisoned_region_before_cleanup_refuses_silent_closure);
+    asx_runtime_reset(test_runtime());
+    RUN_TEST(gh6_parallel_run_finalizers_ceiling_and_observable_shutdown_report);
 
     TEST_REPORT();
     return test_failures;

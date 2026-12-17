@@ -78,9 +78,21 @@ typedef struct {
     uint32_t polls;       /* polls the finalizer has been given */
     uint32_t poll_budget; /* polls allowed; the config's, at admission */
     asx_time deadline;    /* its absolute time budget, at admission */
+    int has_ceiling;      /* 1 when a region shutdown ceiling bounds this finalizer */
+    asx_budget ceiling;   /* monotonic meet of region shutdown ceilings */
     int exhausted;        /* its budget was found spent (escalated once) */
     int sync;             /* run.fn is the entry: one call, no budget to spend */
 } asx_region_finalizer;
+
+/* Observable region finalization counters and explicit disposition. */
+typedef struct {
+    asx_finalization_disposition disposition;
+    asx_status last_status;
+    uint32_t finalizers_completed;
+    uint32_t finalizers_exhausted;
+    uint32_t finalizers_denied_slot;
+    uint32_t polls_charged;
+} asx_region_finalization_state;
 
 typedef struct {
     asx_region_state state;
@@ -134,6 +146,7 @@ typedef struct {
     uint32_t lab_pending_admissions;
     /* The async finalizer running as this region's cleanup task, if any. */
     asx_region_finalizer finalizer;
+    asx_region_finalization_state finalization;
 } asx_region_slot;
 
 typedef struct {
@@ -1301,6 +1314,17 @@ ASX_MUST_USE asx_status asx_task_complete_state_internal(asx_task_slot *t, asx_t
  * finalizer of every FINALIZING region that has none running, in the order
  * the regions entered FINALIZING; returns how many it spawned. */
 uint32_t asx_region_admit_finalizers_internal(asx_kernel *k);
+
+/* Admit the top pending LIFO finalizer strictly for `region`, if `region` is
+ * FINALIZING with no active finalizer. Returns 1 if admitted, 0 otherwise. */
+uint32_t asx_region_admit_finalizer_for_internal(asx_kernel *k, asx_region_id region);
+
+/* Admit ready finalizers for any FINALIZING region in `region`'s subtree. */
+uint32_t asx_region_admit_finalizers_subtree_internal(asx_kernel *k, asx_region_id region);
+
+/* Populate an observable finalization/shutdown report for `region`. */
+void asx_region_fill_finalization_report_internal(asx_region_id region, const asx_region_slot *r,
+                                                  asx_finalization_report *out);
 /* Whether any FINALIZING region still has an async finalizer to run or
  * running: the run is not quiescent while there is one. */
 int asx_region_finalizers_pending_internal(const asx_kernel *k);

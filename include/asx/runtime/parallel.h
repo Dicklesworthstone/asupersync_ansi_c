@@ -25,6 +25,7 @@
 #include <asx/asx_status.h>
 #include <asx/core/affinity.h>
 #include <asx/core/budget.h>
+#include <asx/runtime/runtime.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -289,6 +290,13 @@ ASX_API uint32_t asx_parallel_worker_count(void);
  * Fairness guarantee: no lane is starved for more than
  * starvation_limit consecutive rounds. */
 ASX_API ASX_MUST_USE asx_status asx_parallel_run(asx_region_id region, asx_budget *budget);
+
+/* Query the finalization/shutdown report captured for the target region when
+ * the most recent asx_parallel_run() returned.
+ * Returns ASX_OK, ASX_E_INVALID_ARGUMENT if out is NULL, ASX_E_INVALID_STATE
+ * if the parallel scheduler is not initialized, or ASX_E_NOT_FOUND before any
+ * run has completed since init/reset. */
+ASX_API ASX_MUST_USE asx_status asx_parallel_get_shutdown_report(asx_finalization_report *out);
 
 /* -------------------------------------------------------------------
  * API: Fairness queries

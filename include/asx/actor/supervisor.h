@@ -96,17 +96,14 @@
  *     pub(crate)), a separate module this port does not have, so the
  *     SharedRestartLimit error is unreachable through the managed
  *     supervisor;
- *   - the part of a child's shutdown budget that reaches finalizers: Rust's
- *     ceiling (RuntimeState::cancel_request_with_shutdown_budget,
- *     state.rs:7556) is also the ShutdownBudget handle of every finalizer
- *     task the region spawns (:8615) and re-publishes a finalizer task it
- *     tightens (:7871). The tasks of a drained generation and of its
- *     sub-regions take the ceiling (asx_child_spec.shutdown_budget); a
- *     region finalizer's budget stays the runtime config's;
+ *   - a child's shutdown budget (`asx_child_spec.shutdown_budget`) tightens
+ *     the drained generation's region ceiling (and its sub-regions' ceilings)
+ *     for both cancelled tasks and region finalizers (BudgetedFinalizer
+ *     deadline/poll-quota enforcement);
  *   - region cleanup outcomes (ManagedSupervisorError::Cleanup and
- *     SupervisorCleanup): Rust's region close returns the finalizers'
- *     outcome (close_with_outcome), which C regions do not record until
- *     bd-9kll.3.4 does, so neither error occurs;
+ *     SupervisorCleanup): the region records finalizer outcomes in
+ *     asx_region_get_close_outcome() and asx_region_get_finalization_report();
+ *     supervisor-level ManagedSupervisorError::Cleanup mapping remains separate;
  *   - the legacy CompiledSupervisor::spawn / ChildStart boot path (:1639),
  *     EXCLUDED: it threads Rust's RuntimeState through a synchronous start
  *     closure, boots the children in compiled order and restarts nothing

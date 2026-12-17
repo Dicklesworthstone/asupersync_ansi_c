@@ -1334,6 +1334,54 @@ ASX_API ASX_MUST_USE asx_status asx_region_defer_sync(asx_region_id region,
 ASX_API ASX_MUST_USE asx_status asx_region_defer_async(asx_region_id region,
                                                        asx_task_poll_fn poll_fn, void *user_data);
 
+/* Cancel a region and its subtree with an explicit shutdown ceiling
+ * (Rust CancelWithBudget / RegionRecord::shutdown_budget).
+ * Tightens the region's shutdown ceiling (monotonic meet) and propagates it
+ * down the subtree to cancelled tasks and region finalizers
+ * (BudgetedFinalizer semantics: deadline checked before poll quota, both
+ * before and after each finalizer poll).
+ * Returns ASX_OK, ASX_E_INVALID_ARGUMENT if reason or shutdown_budget is NULL,
+ * or a region lookup / cancel refusal status. */
+ASX_API ASX_MUST_USE asx_status asx_region_cancel_with_budget(asx_region_id region,
+                                                              const asx_cancel_reason *reason,
+                                                              const asx_budget *shutdown_budget);
+
+/* Explicit finalization disposition for bounded shutdown, task-slot denial,
+ * poisoned regions, and unresolved obligations. */
+typedef enum {
+    ASX_FINALIZE_NONE = 0,
+    ASX_FINALIZE_COMPLETE = 1,
+    ASX_FINALIZE_PENDING = 2,
+    ASX_FINALIZE_CEILING_EXHAUSTED = 3,
+    ASX_FINALIZE_SLOT_DENIED = 4,
+    ASX_FINALIZE_POISONED = 5,
+    ASX_FINALIZE_UNRESOLVED_OBLIGATIONS = 6
+} asx_finalization_disposition;
+
+/* Structured, observable finalization outcome for a region (also captured
+ * after asx_parallel_run returns via asx_parallel_get_shutdown_report). */
+typedef struct {
+    asx_region_state region_state;
+    asx_finalization_disposition disposition;
+    asx_status last_status;
+    int poisoned;
+    int has_shutdown_ceiling;
+    uint32_t finalizers_completed;
+    uint32_t finalizers_exhausted;
+    uint32_t finalizers_denied_slot;
+    uint32_t finalizers_pending;
+    uint32_t polls_charged;
+    uint32_t unresolved_obligations;
+    int has_close_outcome;
+    asx_outcome close_outcome;
+} asx_finalization_report;
+
+/* Read the current finalization/shutdown report for `region`.
+ * Safe in every region state, including FINALIZING, CLOSED, and poisoned.
+ * Returns ASX_OK, ASX_E_INVALID_ARGUMENT if out is NULL, or a lookup error. */
+ASX_API ASX_MUST_USE asx_status asx_region_get_finalization_report(asx_region_id region,
+                                                                   asx_finalization_report *out);
+
 /* Read a region's close outcome, as Rust's
  * RuntimeState::region_close_outcome does (runtime/state.rs:3743): the
  * outcomes of the tasks that completed in it, joined (asx_outcome_join:

@@ -959,3 +959,9 @@ asx_status asx_region_cancel_request_ceiling_internal(asx_region_id region,
     }
     return asx_region_cancel_request(region, reason);
 }
+
+asx_status asx_region_cancel_with_budget(asx_region_id region, const asx_cancel_reason *reason,
+                                         const asx_budget *shutdown_budget) {
+    if (reason == NULL || shutdown_budget == NULL) return ASX_E_INVALID_ARGUMENT;
+    return asx_region_cancel_request_ceiling_internal(region, reason, shutdown_budget);
+}
